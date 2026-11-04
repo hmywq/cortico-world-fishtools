@@ -1,0 +1,7 @@
+node_modules/
+*.bak*
+_err.txt
+HANDOFF.md
+PITFALLS.md
+*.log
+.DS_Store

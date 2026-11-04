@@ -1,0 +1,68 @@
+{
+  "name": "cortico-world-fishtools",
+  "version": "0.3.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "import-memory": "node scripts/import-memory.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "鱼脑",
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css",
+    "tags": [
+      "qq",
+      "music",
+      "sticker",
+      "local"
+    ]
+  },
+  "license": "MIT",
+  "description": "鱼脑：给 Coo 用的长期记忆与召回世界（以她自己的话为锚，纯本地检索，不需要向量模型、不需要下载任何模型）。 / Fish-brain: long-term memory + recall world for Coo — anchored on her own words, fully local, zero embedding model.",
+  "files": [
+    "src",
+    "dist",
+    "tools",
+    "scripts",
+    "ENV_PROMPT.md",
+    "ingest-criteria.md",
+    "README.md",
+    "LICENSE",
+    "MANIFEST.json"
+  ],
+  "author": {
+    "name": "fish-brain contributors"
+  },
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "coo",
+    "coopanion",
+    "memory",
+    "recall",
+    "rag",
+    "local",
+    "qq",
+    "deepseek"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OWNER/cortico-world-fishtools.git"
+  },
+  "homepage": "https://github.com/OWNER/cortico-world-fishtools#readme",
+  "bugs": {
+    "url": "https://github.com/OWNER/cortico-world-fishtools/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
