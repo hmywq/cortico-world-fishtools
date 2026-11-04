@@ -24,7 +24,7 @@
     ]
   },
   "license": "MIT",
-  "description": "鱼脑：给 Coo 用的长期记忆与召回世界（以她自己的话为锚，纯本地检索，不需要向量模型、不需要下载任何模型）。 / Fish-brain: long-term memory + recall world for Coo — anchored on her own words, fully local, zero embedding model.",
+  "description": "鱼脑：Coo 的长期记忆与召回世界——以她自己的话为锚，纯本地检索，不需要向量模型、不需要下载任何模型。 / Fish-brain: long-term memory + recall world for Coo, anchored on her own words, fully local, zero embedding model.",
   "files": [
     "src",
     "dist",
@@ -49,18 +49,19 @@
     "rag",
     "local",
     "qq",
-    "deepseek"
+    "deepseek",
+    "agent-memory"
   ],
   "engines": {
     "node": ">=22"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/cortico-world-fishtools.git"
+    "url": "git+https://github.com/GITHUB_USER/cortico-world-fishtools.git"
   },
-  "homepage": "https://github.com/OWNER/cortico-world-fishtools#readme",
+  "homepage": "https://github.com/GITHUB_USER/cortico-world-fishtools#readme",
   "bugs": {
-    "url": "https://github.com/OWNER/cortico-world-fishtools/issues"
+    "url": "https://github.com/GITHUB_USER/cortico-world-fishtools/issues"
   },
   "publishConfig": {
     "access": "public"
