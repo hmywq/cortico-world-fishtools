@@ -65,5 +65,8 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "bin": {
+    "cortico-world-fishtools": "scripts/import-memory.mjs"
   }
 }
