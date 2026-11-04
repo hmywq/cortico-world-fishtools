@@ -57,11 +57,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/GITHUB_USER/cortico-world-fishtools.git"
+    "url": "git+https://github.com/hmywq/cortico-world-fishtools.git"
   },
-  "homepage": "https://github.com/GITHUB_USER/cortico-world-fishtools#readme",
+  "homepage": "https://github.com/hmywq/cortico-world-fishtools#readme",
   "bugs": {
-    "url": "https://github.com/GITHUB_USER/cortico-world-fishtools/issues"
+    "url": "https://github.com/hmywq/cortico-world-fishtools/issues"
   },
   "publishConfig": {
     "access": "public"
