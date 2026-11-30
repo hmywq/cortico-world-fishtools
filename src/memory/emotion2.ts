@@ -16,30 +16,12 @@
  *   · `region='fact'` 且没信号 → 0
  *   · **同一条取"最强"的那一个信号，不叠加**（叠三层会失真成 -1/1，没有区分度）
  */
-import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, renameSync, statSync, copyFileSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { detectEmotion } from './emotion.ts';
 import type { Entry } from './store.ts';
 import { isOwnerName as _idIsOwnerName } from '../identity.ts';
-
-/** 只保留最近 keep 份 `.bak-*`，其余删除（防备份无限增长）。失败静默。 */
-function pruneBackups(file: string, keep = 3): void {
-  try {
-    // 2026-11-03 修：Windows 路径是反斜杠，原来只找 '/' -> lastIndexOf 返回 -1 ->
-    // dir 变成 '.'、base 变成整条路径 -> startsWith 永远不命中 -> 备份从不清。
-    const sep = Math.max(file.lastIndexOf('/'), file.lastIndexOf(String.fromCharCode(92)));
-    const dir = file.slice(0, sep + 1) || '.';
-    const base = file.slice(sep + 1);
-    const cands = readdirSync(dir)
-      .filter((n) => n.startsWith(base + '.bak-'))
-      .sort();
-    for (const n of cands.slice(0, Math.max(0, cands.length - keep))) {
-      // 只删本文件的旧备份（同族），不碰其它
-      try { unlinkSync(dir + n); } catch { /* 忽略 */ }
-    }
-  } catch { /* 忽略 */ }
-}
-
+import { readEntriesSnapshot, snapshotFromBytes, transactEntries, withLockedFiles, revisionOf, type Snapshot } from './txn.ts';
+import { withFileSetTransaction } from './file-set.ts';
 
 /** sidecar 文件名 */
 export const EMOTION_FILE = 'emotions.jsonl';
@@ -196,105 +178,89 @@ function emoPath(memDir: string): string {
   return join(String(memDir || ''), EMOTION_FILE);
 }
 
-const loadCache = new Map<string, { mtimeMs: number; byId: Map<string, EmotionRecord> }>();
+const loadCache = new Map<string, { revision: string; byId: Map<string, EmotionRecord> }>();
 
-/** 读 emotions.jsonl（带 mtime 缓存）。没有文件 → 空表，不抛。 */
+/** Read through committed recovery and compare actual content, not mtime. */
 export function loadEmotions(memDir: string): Map<string, EmotionRecord> {
-  const file = emoPath(memDir);
-  if (!memDir || !existsSync(file)) return new Map();
-  let mtimeMs = 0;
-  try {
-    mtimeMs = statSync(file).mtimeMs;
-  } catch {
-    return new Map();
+  if (!memDir) return new Map();
+  const file = emoPath(memDir), snapshot = readEntriesSnapshot<EmotionRecord>(file);
+  let cached = loadCache.get(file);
+  if (!cached || cached.revision !== snapshot.revision) {
+    const byId = new Map<string, EmotionRecord>();
+    for (const rec of snapshot.entries) if (typeof rec.id === 'string' && rec.id) byId.set(rec.id, rec);
+    cached = { revision: snapshot.revision, byId };
+    loadCache.set(file, cached);
   }
-  const cached = loadCache.get(file);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.byId;
-  const byId = new Map<string, EmotionRecord>();
-  try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const s = line.trim();
-      if (!s) continue;
-      try {
-        const rec = JSON.parse(s) as EmotionRecord;
-        if (rec?.id) byId.set(String(rec.id), rec);
-      } catch {
-        /* 坏行跳过 */
-      }
-    }
-  } catch {
-    return new Map();
-  }
-  loadCache.set(file, { mtimeMs, byId });
-  return byId;
+  return structuredClone(cached.byId);
 }
 
 export function invalidateEmotionCache(memDir?: string): void {
-  if (!memDir) {
-    loadCache.clear();
-    return;
-  }
-  loadCache.delete(emoPath(memDir));
+  if (!memDir) loadCache.clear();
+  else loadCache.delete(emoPath(memDir));
 }
 
-/** 备份 emotions.jsonl（写前必做）。返回备份路径；没有旧文件返回 ''；备份失败返回 null。 */
-function backupEmo(file: string): string | null {
-  if (!existsSync(file)) return '';
-  const bak = `${file}.bak-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
-  try {
-    copyFileSync(file, bak);
-    pruneBackups(file);
-    return bak;
-  } catch {
-    try {
-      writeFileSync(bak, readFileSync(file));
-      return bak;
-    } catch {
-      return null;
-    }
+/** Preserve every original span; only identified records are eligible for edits. */
+export function emotionSpans(bytes: Buffer) {
+  const spans: Array<{ bytes: Buffer; record?: Record<string, unknown>; id?: string; nonblank: boolean }> = [];
+  for (let start = 0; start < bytes.length;) {
+    const newline = bytes.indexOf(10, start), end = newline < 0 ? bytes.length : newline + 1;
+    const span = bytes.subarray(start, end); start = end;
+    const parsed = snapshotFromBytes('', span), record = parsed.entries[0];
+    const id = typeof record?.id === 'string' && record.id ? record.id : undefined;
+    spans.push({ bytes: span, record, id, nonblank: !!parsed.entries.length || !!parsed.badLineBytes.length });
   }
+  return spans;
 }
 
-/**
- * 追加/更新一批情绪值（**写前备份**；同 id 后写覆盖先写 = 可增量重算）。
- * 只动 `emotions.jsonl`，**不碰 entries.jsonl**。
- */
+/** The single managed preimage is verified before replacing the sidecar.
+ * Backup errors propagate. Old timestamped backups are never pruned here. */
+export function mutateEmotions<T>(memDir: string, mutate: (snapshot: Snapshot) => { raw: Buffer; value: T }, backupDir?: string): { value: T; backedUp: string } {
+  return withFileSetTransaction(memDir, () => {
+    const file = emoPath(memDir), backup = backupDir ? join(backupDir, EMOTION_FILE + '.bak-current') : file + '.bak-current';
+    let backedUp = '';
+    const result = transactEntries(file, snapshot => {
+      const before = Buffer.from(snapshot.rawBytes), out = mutate(snapshot);
+      if (!before.equals(out.raw) && revisionOf(file) !== 'missing') {
+        withLockedFiles([backup], port => {
+          port.replace(backup, before, revisionOf(backup));
+          if (!port.read(backup).rawBytes.equals(before)) throw Error('EMOTION_PREIMAGE_VERIFY_FAILED');
+        });
+        backedUp = backup;
+      }
+      return out;
+    });
+    invalidateEmotionCache(memDir);
+    return { value: result.value as T, backedUp };
+  });
+}
+
+/** Merge within the fresh writer lock; retain unknown fields and raw spans. */
 export function appendEmotions(
   memDir: string,
   items: ReadonlyArray<{ id: string; valence: number; arousal: number; why: string }>,
   opts?: { now?: number },
 ): { added: number; updated: number; backedUp: string | null } {
-  const file = emoPath(memDir);
   if (!memDir || !items.length) return { added: 0, updated: 0, backedUp: null };
-  const old = loadEmotions(memDir);
-  const merged = new Map(old);
-  let added = 0;
-  let updated = 0;
   const at = new Date(opts?.now ?? Date.now()).toISOString();
-  for (const it of items) {
-    const id = String(it?.id ?? '');
-    if (!id) continue;
-    if (merged.has(id)) updated += 1;
-    else added += 1;
-    merged.set(id, { id, valence: r2(it.valence), arousal: r2(it.arousal), why: String(it.why ?? ''), at });
-  }
-  const bak = backupEmo(file);
-  if (bak === null) return { added: 0, updated: 0, backedUp: null };
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    writeFileSync(tmp, [...merged.values()].map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
-    renameSync(tmp, file);
-  } catch (err) {
-    try {
-      if (existsSync(tmp)) unlinkSync(tmp);
-    } catch {
-      /* ignore */
+  const result = mutateEmotions(memDir, snapshot => {
+    const spans = emotionSpans(snapshot.rawBytes), last = new Map<string, number>();
+    spans.forEach((span, index) => { if (span.id) last.set(span.id, index); });
+    const changes = new Map<string, EmotionRecord>(); let added = 0, updated = 0;
+    for (const it of items) {
+      const id = String(it?.id ?? ''); if (!id) continue;
+      if (last.has(id) || changes.has(id)) updated++; else added++;
+      changes.set(id, { id, valence: r2(it.valence), arousal: r2(it.arousal), why: String(it.why ?? ''), at });
     }
-    throw err;
-  }
-  invalidateEmotionCache(memDir);
-  return { added, updated, backedUp: bak };
+    const output = spans.map((span, index) => {
+      const change = span.id && last.get(span.id) === index ? changes.get(span.id) : undefined;
+      return change ? Buffer.from(JSON.stringify({ ...span.record, ...change }) + '\n') : span.bytes;
+    });
+    let raw = Buffer.concat(output);
+    const extra = [...changes.values()].filter(item => !last.has(item.id));
+    if (extra.length) raw = Buffer.concat([raw, Buffer.from((raw.length && raw.at(-1) !== 10 ? '\n' : '') + extra.map(item => JSON.stringify(item)).join('\n') + '\n')]);
+    return { raw, value: { added, updated } };
+  });
+  return { ...result.value, backedUp: result.backedUp };
 }
 
 /** 把批注按 entryId 归组（给 `scoreValence` 用）。 */
@@ -312,23 +278,8 @@ export function annotationsByEntry(anns: readonly AnnotationLike[]): Map<string,
 
 /** 读 annotations.jsonl（只读；坏行跳过）。 */
 export function loadAnnotations(file: string): AnnotationLike[] {
-  if (!file || !existsSync(file)) return [];
-  const out: AnnotationLike[] = [];
-  try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const s = line.trim();
-      if (!s) continue;
-      try {
-        const rec = JSON.parse(s) as AnnotationLike;
-        if (rec?.entryId) out.push(rec);
-      } catch {
-        /* 坏行跳过 */
-      }
-    }
-  } catch {
-    return [];
-  }
-  return out;
+  if (!file) return [];
+  return readEntriesSnapshot(file).entries.filter(rec => typeof rec.entryId === 'string' && rec.entryId) as AnnotationLike[];
 }
 
 /** 批量算（不改盘）：给 backfill 用。 */

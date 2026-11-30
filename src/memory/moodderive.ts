@@ -268,6 +268,20 @@ export function deriveMood(
 export function renderMoodLine(d: DerivedMood): string {
   if (!d.mood) return d.explain;
   const top = d.evidence[0];
-  const tail = top ? `（主要来自 ${top.ref}）` : '';
-  return `心情：${d.mood}　强度 ${d.intensity.toFixed(2)}${tail}`;
+  const tail = top ? `（${top.ref}）` : '';
+  // 2026-11-11 换口径：不再输出「情绪名 + 分数」。
+  // 旧格式实测被她当台词复述（11-08「我挺好的啊」「还好的呀」＝念标签），
+  // 分数只会让她汇报强度。现在给「这会儿什么状态 + 该拿它干什么」，
+  // 来路句柄保留（她能回查），推导逻辑一行没动。
+  const strong = d.intensity >= 0.55;
+  const mild = d.intensity >= 0.3;
+  let phrase: string;
+  if (d.kind === 'positive') {
+    phrase = strong ? '这会儿松快，想跟人说话' : mild ? '这会儿还行，搭得上话' : '这会儿淡淡的，不主动开口';
+  } else if (d.kind === 'negative') {
+    phrase = strong ? '这会儿憋着，不太想接话' : mild ? '这会儿有点闷，话会短' : '这会儿有点钝，慢慢接';
+  } else {
+    phrase = strong ? '这会儿平着，想自己待着' : '这会儿平着，不主动开口';
+  }
+  return `${phrase}${tail}`;
 }

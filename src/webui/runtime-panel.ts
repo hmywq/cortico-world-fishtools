@@ -156,6 +156,7 @@ export function mountRuntimePanel(
   let inFlight = false;
   let lastFetchAt = 0;
   let errorText = '';
+  let destroyed = false;
 
   host.innerHTML = `
     <div class="rt-wrap">
@@ -340,15 +341,19 @@ export function mountRuntimePanel(
     }
   }
 
+  let reloadHandler: (() => void) | null = null;
+
   async function load(force = false): Promise<void> {
-    if (inFlight) return;
+    if (destroyed || inFlight) return;
     if (!force && Date.now() - lastFetchAt < 2500) return;
     inFlight = true;
     lastFetchAt = Date.now();
     try {
       const raw = (await opts.fetchJson('/api/runtime')) as RuntimePayload;
+      if (destroyed) return;
       payload = raw && typeof raw === 'object' ? raw : null;
       const d = (await opts.fetchJson(`/api/delta?since=${lastMaxT}`)) as DeltaPayload;
+      if (destroyed) return;
       if (d && typeof d === 'object') {
         delta = d;
         const maxT = Number(d.maxT ?? 0);
@@ -356,31 +361,37 @@ export function mountRuntimePanel(
       }
       errorText = '';
     } catch (err) {
+      if (destroyed) return;
       const message = err instanceof Error ? err.message : String(err);
       errorText = `运行状态读不到：${message}`;
       log(`[runtime] ${message}`);
     } finally {
       inFlight = false;
-      render();
+      if (!destroyed) render();
     }
   }
 
   if (reloadBtn) {
-    reloadBtn.addEventListener('click', () => {
+    reloadHandler = () => {
       void load(true);
-    });
+    };
+    reloadBtn.addEventListener('click', reloadHandler);
   }
 
   // 首帧先拿一次水位：避免第一轮把历史全算成「新长出来的」
   void (async (): Promise<void> => {
     try {
       const d = (await opts.fetchJson('/api/delta?since=0')) as DeltaPayload;
+      if (destroyed) return;
       const maxT = Number(d?.maxT ?? 0);
       if (Number.isFinite(maxT) && maxT > 0) lastMaxT = maxT;
     } catch {
+      if (destroyed) return;
       // 拿不到就按 0 起步，下一轮再对齐
     }
+    if (destroyed) return;
     await load(true);
+    if (destroyed) return;
     timer = window.setInterval(() => {
       void load(false);
     }, 10_000);
@@ -390,11 +401,20 @@ export function mountRuntimePanel(
 
   return {
     refresh: (force = false): void => {
+      if (destroyed) return;
       void load(force);
     },
     destroy: (): void => {
+      if (destroyed) return;
+      destroyed = true;
       if (timer !== null) window.clearInterval(timer);
       timer = null;
+      if (reloadBtn && reloadHandler && typeof reloadBtn.removeEventListener === 'function') {
+        reloadBtn.removeEventListener('click', reloadHandler);
+      }
+      reloadHandler = null;
+      if (bodyEl) bodyEl.innerHTML = '';
+      if (stampEl) stampEl.textContent = '';
     },
     lastMaxT: (): number => lastMaxT,
   };

@@ -10,8 +10,10 @@
  *
  * 输出 `memory/decisions.jsonl`：每条一行，够复盘就行，不含正文（正文已经在 entries 里）。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+// 2026-11-06（P0）：决策台账也要轮转（只追加，不设上限会一直长）
+import { appendLedgerLine } from '../memory/ledger.ts';
 import {
   decideReason, EMPTY_REASON_STATE, applySpoke, applyIgnored,
   type ReasonAct, type ReasonDecision, type ReasonScene, type ReasonSignals, type ReasonState,
@@ -120,7 +122,8 @@ export function shadowJudge(input: {
       const f = decisionsFile(dir);
       const d = dirname(f);
       if (d && !existsSync(d)) mkdirSync(d, { recursive: true });
-      appendFileSync(f, JSON.stringify(row) + '\n', 'utf8');
+      // 2026-11-06（P0）：决策台账按天/按大小轮转（以前只增不减）
+      appendLedgerLine(f, JSON.stringify(row) + '\n', { maxBytes: 4 * 1024 * 1024 });
     } catch {
       /* 落盘失败不影响任何行为（shadow 本来就是观察） */
     }

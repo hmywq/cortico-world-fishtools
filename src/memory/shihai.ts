@@ -112,9 +112,11 @@ export function shihaiPaths(memDir: string, override?: string): { base: string; 
   const journals: string[] = [];
   try {
     const profiles = join(base, 'profiles');
-    if (existsSync(profiles)) {
-      for (const p of readdirSync(profiles)) {
-        const f = join(profiles, p, 'journal.jsonl');
+    const root = existsSync(profiles) ? profiles : base;
+    if (root && existsSync(root)) {
+      for (const profile of readdirSync(root, { withFileTypes: true })) {
+        if (!profile.isDirectory()) continue;
+        const f = join(root, profile.name, 'journal.jsonl');
         if (existsSync(f)) journals.push(f);
       }
     }
@@ -137,6 +139,33 @@ let cache: Cache | null = null;
  */
 let storeCache: { key: string; points: ShihaiPoint[]; degraded: number; journals: string[] } | null = null;
 
+/**
+ * 2026-11-06（P0）：journal 重放计数 —— 用来证明「剥离未引用前缀块」之后，
+ * 前缀不再因 lifeBlock() 每轮重放 510KB 的识海 journal。
+ * 只读计数，不影响行为。
+ */
+export const shihaiLoadStats = {
+  /** 真正重放（Store.load）次数 */
+  replays: 0,
+  /** 命中 mtime 缓存次数 */
+  cacheHits: 0,
+  /** 重放过的 journal 字节数合计 */
+  bytes: 0,
+  /** 最近一次重放的时点（ISO） */
+  lastReplayAt: '',
+};
+
+export function getShihaiLoadStats(): typeof shihaiLoadStats {
+  return { ...shihaiLoadStats };
+}
+
+export function resetShihaiLoadStats(): void {
+  shihaiLoadStats.replays = 0;
+  shihaiLoadStats.cacheHits = 0;
+  shihaiLoadStats.bytes = 0;
+  shihaiLoadStats.lastReplayAt = '';
+}
+
 export function loadPoints(memDir: string, opts: { shihaiDir?: string } = {}): {
   points: ShihaiPoint[];
   journals: string[];
@@ -154,11 +183,23 @@ export function loadPoints(memDir: string, opts: { shihaiDir?: string } = {}): {
     }
   }).join('|');
   if (storeCache && storeCache.key === key) {
+    shihaiLoadStats.cacheHits += 1;
     return { points: storeCache.points, journals: storeCache.journals, degraded: storeCache.degraded, fromCache: true };
   }
 
   const points: ShihaiPoint[] = [];
   let degraded = 0;
+  let replayBytes = 0;
+  for (const f of journals) {
+    try {
+      replayBytes += statSync(f).size;
+    } catch {
+      /* 取不到大小就只计次数 */
+    }
+  }
+  shihaiLoadStats.replays += 1;
+  shihaiLoadStats.bytes += replayBytes;
+  shihaiLoadStats.lastReplayAt = new Date().toISOString();
   for (const f of journals) {
     try {
       const profileDir = dirname(f);   // <...>/profiles/<profile>

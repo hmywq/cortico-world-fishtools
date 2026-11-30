@@ -3,7 +3,7 @@
  * 移植参照 `cortico-world-fatfish/src/definition.ts`（同样是 kind:world / api:6）。
  */
 import type { WorldDefinition, WorldContext } from 'cortico/world.ts';
-import { FISHTOOLS_DEFAULTS, FISHTOOLS_ID, fishtoolsConfigGroups, type FishToolsConfigSection } from './config.ts';
+import { FISHTOOLS_DEFAULTS, FISHTOOLS_ID, fishtoolsConfigGroups, readNativeFishtoolsSettings, type FishToolsConfigSection } from './config.ts';
 import { FishToolsWorld } from './world.ts';
 
 export const FISHTOOLS: WorldDefinition<FishToolsConfigSection> = {
@@ -23,5 +23,5 @@ export const FISHTOOLS: WorldDefinition<FishToolsConfigSection> = {
     }),
 };
 
-export { fishtoolsConfigGroups };
+export { fishtoolsConfigGroups, readNativeFishtoolsSettings, FishToolsWorld };
 export default FISHTOOLS;

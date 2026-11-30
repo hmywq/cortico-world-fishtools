@@ -21,7 +21,7 @@
  *
  * 纯 ESM TypeScript、零依赖。
  */
-import { readFileSync, appendFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import {readEntriesSnapshot,transactEntries} from './txn.ts';
 import { dirname, join } from 'node:path';
 import type { Entry } from './store.ts';
 
@@ -35,22 +35,8 @@ type HitRow = { id?: string; at?: string; n?: number };
 export function loadHits(memoryDir: string): Map<string, { hits: number; last: string }> {
   const out = new Map<string, { hits: number; last: string }>();
   const file = hitsFilePath(memoryDir);
-  if (!memoryDir || !existsSync(file)) return out;
-  let raw = '';
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return out;
-  }
-  for (const line of raw.split('\n')) {
-    const s = line.trim();
-    if (!s) continue;
-    let row: HitRow & { ids?: string[] };
-    try {
-      row = JSON.parse(s) as HitRow & { ids?: string[] };
-    } catch {
-      continue;
-    }
+  if (!memoryDir) return out;
+  for (const row of readEntriesSnapshot(file).entries as (HitRow & {ids?:string[]})[]) {
     const at = String(row.at || '');
     // 两种行格式：未压缩 `{at, ids:[...]}`（一次召回一行）、压缩后 `{id, n, at}`（每 id 一行）
     const ids = Array.isArray(row.ids) ? row.ids.map((x) => String(x || '').trim()) : [String(row.id || '').trim()];
@@ -100,12 +86,8 @@ export function recordHits(memoryDir: string, ids: string[], at?: string): numbe
   const clean = Array.from(new Set(ids.map((x) => String(x || '').trim()).filter(Boolean)));
   if (!memoryDir || !clean.length) return 0;
   const file = hitsFilePath(memoryDir);
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, JSON.stringify({ at: at || new Date().toISOString(), ids: clean }) + '\n', 'utf8');
-  } catch {
-    return 0;
-  }
+  const suffix=Buffer.from(JSON.stringify({at:at||new Date().toISOString(),ids:clean})+'\n');
+  transactEntries(file,snapshot=>({raw:Buffer.concat([snapshot.rawBytes,snapshot.rawBytes.length&&snapshot.rawBytes.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),suffix])}));
   return clean.length;
 }
 
@@ -116,22 +98,12 @@ export function recordHits(memoryDir: string, ids: string[], at?: string): numbe
  */
 export function compactHits(memoryDir: string, knownIds?: Set<string>, maxLines = 4000): { before: number; after: number } | null {
   const file = hitsFilePath(memoryDir);
-  if (!memoryDir || !existsSync(file)) return null;
-  let lines: string[] = [];
-  try {
-    lines = readFileSync(file, 'utf8').split('\n').filter((l) => l.trim());
-  } catch {
-    return null;
-  }
-  if (lines.length < maxLines) return null;
+  if (!memoryDir) return null;
+  const result=transactEntries(file,snapshot=>{
+  const lines=snapshot.raw.split('\n').filter(l=>l.trim());
+  if(lines.length<maxLines)return {raw:snapshot.rawBytes,value:null};
   const agg = new Map<string, { hits: number; last: string }>();
-  for (const line of lines) {
-    let row: HitRow & { ids?: string[] };
-    try {
-      row = JSON.parse(line) as HitRow & { ids?: string[] };
-    } catch {
-      continue;
-    }
+  for (const row of snapshot.entries as (HitRow & {ids?:string[]})[]) {
     const at = String(row.at || '');
     const ids = Array.isArray(row.ids) ? row.ids.map(String) : row.id ? [String(row.id)] : [];
     const n = Number(row.n) > 0 ? Number(row.n) : 1;
@@ -146,14 +118,8 @@ export function compactHits(memoryDir: string, knownIds?: Set<string>, maxLines 
       }
     }
   }
-  const out = Array.from(agg.entries())
-    .sort((a, b) => (a[1].last > b[1].last ? -1 : 1))
-    .map(([id, v]) => JSON.stringify({ id, n: v.hits, at: v.last }))
-    .join('\n');
-  try {
-    writeFileSync(file, out ? out + '\n' : '', 'utf8');
-  } catch {
-    return null;
-  }
-  return { before: lines.length, after: agg.size };
+  const records=Array.from(agg.entries()).sort((a,b)=>a[1].last>b[1].last?-1:1).map(([id,v])=>({id,n:v.hits,at:v.last}));
+  return {entries:records,value:{before:lines.length,after:agg.size}};
+  });
+  return result.value as {before:number;after:number}|null;
 }

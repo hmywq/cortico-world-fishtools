@@ -1,0 +1,105 @@
+/* ══════════════════════════════════════════════════════════════════════════
+   鱼脑 · 现状
+   旧规则已归档为 webui.legacy.css.bak-20261030 —— 这里只保留这一页需要的极简样式。
+   原则：**所有颜色显式写死，绝不 inherit**（宿主浅色主题时 inherit = 黑底黑字）
+   底色 #0b0d10 / 正文 #e6e8eb / 次要 #9aa3ad / 表头 #c9ced6 / 线 #22262e
+   绿 #4ade80 / 琥珀 #fbbf24 / 红 #f87171
+   ══════════════════════════════════════════════════════════════════════════ */
+
+.ft-status,
+.ft-status * {
+  box-sizing: border-box;
+}
+
+/* 根容器：显式配色（不依赖宿主主题） */
+.ft-status {
+  background: #0b0d10;
+  color: #e6e8eb;
+  font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 12px;
+}
+
+.ft-status h3 {
+  color: #c9ced6;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 10px 0 0;
+}
+
+.ft-status .ft-candidate {
+  background: #14171c;
+  color: #e6e8eb;
+  border: 1px solid #22262e;
+  border-radius: 4px;
+  padding: 8px;
+  overflow-wrap: anywhere;
+}
+
+.ft-status table {
+  width: 100%;
+  border-collapse: collapse;
+  color: #e6e8eb;
+  background: transparent;
+}
+
+.ft-status th {
+  color: #c9ced6;
+  text-align: left;
+  font-weight: 600;
+  padding: 6px 8px;
+  border-bottom: 1px solid #22262e;
+  white-space: nowrap;
+}
+
+.ft-status td {
+  color: #e6e8eb;
+  padding: 5px 8px;
+  border-bottom: 1px solid #22262e;
+  vertical-align: top;
+}
+
+/* 按钮 / 输入：同样显式配色，避免继承宿主（浅色主题下会变黑字） */
+.ft-status button {
+  background: #14171c;
+  color: #e6e8eb;
+  border: 1px solid #22262e;
+  border-radius: 4px;
+  padding: 3px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ft-status button:hover {
+  background: #1b2027;
+  color: #e6e8eb;
+}
+
+.ft-status button[disabled] {
+  background: #14171c;
+  color: #9aa3ad;
+  border-color: #22262e;
+  cursor: default;
+}
+
+.ft-status input,
+.ft-status select {
+  background: #14171c;
+  color: #e6e8eb;
+  border: 1px solid #22262e;
+  border-radius: 4px;
+  font: inherit;
+  padding: 2px 6px;
+}
+
+.ft-status code {
+  background: #14171c;
+  color: #e6e8eb;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+/* 颜色语义（只表达数据状态，不做装饰；无渐变、无动画、无发光） */
+.ft-status .is-ok { color: #4ade80; }
+.ft-status .is-warn { color: #fbbf24; }
+.ft-status .is-bad { color: #f87171; }
+.ft-status .is-dim { color: #9aa3ad; }

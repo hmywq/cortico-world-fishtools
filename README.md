@@ -1,76 +1,101 @@
-# 鱼脑 · FishTools（cortico-world-fishtools）
+<div align="center">
 
-> 给 **Coo（Coopanion）** 用的长期记忆与召回世界。
-> 以「她自己说过的话」为锚点把对话压成记忆单元；纯本地检索，**不需要向量模型、不需要下载任何模型、不联网**。
+# 🐟 鱼脑 · FishTools
 
-一句话版本：**她说过的话，按她自己的说法存起来，以后用她自己的说法就能翻回来。**
+**给 Coo（Coopanion）打造的纯本地长期记忆与召回世界**
 
----
+*她说过的话，按她自己的说法存起来；以后用她自己的说法就能翻回来。*
 
-## 这个包解决什么问题
+[![Version](https://img.shields.io/badge/version-0.4.0-6C5CE7?style=flat-square)](./CHANGELOG.md)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Zero Embedding](https://img.shields.io/badge/embedding-0%20models-00B894?style=flat-square)](#设计取舍为什么不用向量)
+[![Local First](https://img.shields.io/badge/privacy-100%25%20local-0984E3?style=flat-square)](#数据存储与隐私)
+[![License: MIT](https://img.shields.io/badge/license-MIT-FDCB6E?style=flat-square)](./LICENSE)
 
-大多数 Agent 的记忆做法是「聊天记录切碎 → 算向量 → 相似度检索」。真用起来会撞三堵墙：
+[核心亮点](#-核心亮点) · [工作原理](#-工作原理) · [快速安装](#-三步快速安装) · [工具清单](#-工具与动作一览) · [Token 实测](#-token-与性能实测) · [常见问题](#-常见问题) · [English](#-english)
 
-1. **要下模型**：嵌入模型几百 MB 到 1 GB，还得常驻一个服务；
-2. **换个说法就查不到**：口语里「一个字一个意思」和「别写太长」是同一件事，字面相似度算不出来；
-3. **查得到但不该说**：群里问到私聊里的事，要么全说、要么全不说。
-
-鱼脑换了个方向：
-
-- **记忆以「她自己那句话」为中心编号**，前后各带三句上下文打包成一个单元（≤600 字）；
-- 检索走「原话直查 → 关键词 → 别名钩子」，**不猜、不凑数**，查不到就明说没记过；
-- 检索零模型调用、零网络、零额外上下文。
-
-只需要 `node >= 22`。
+</div>
 
 ---
 
-## 它长什么样
+## ✨ 核心亮点
 
-一个世界，**8 个工具、43 个动作**（括号里是动作）：
+| 维度 | 鱼脑的做法 | 带来的直接体验 |
+| :--- | :--- | :--- |
+| 🪶 **零模型 · 零依赖** | 不需要向量模型、不需要 Ollama、不联网 | 只要 `Node >= 22`，装上即用，查记忆 **0 额外 Token** |
+| 🎯 **原话为锚 · 不瞎凑数** | 以「她自己说的话」为锚点，前后各带 3 句上下文（≤600 字） | 原话直查命中率 **10/10**，查不到就明说没记过，绝不胡编 |
+| 🧩 **8 工具 · 43 动作** | 刻意把 46 个碎片工具压缩合并为 8 个动作化工具 | 每次请求直接省 **4,011 tokens（−42.8%）** |
+| 🛡️ **事务写盘 · 永不丢记忆** | `v0.4.0` 新增事务账本、失败队列、冷归档与自动备份恢复 | 重启前自动冲刷待写队列，不怕断电、重启丢最后几句话 |
+| 🌌 **实时面板 + 3D 星图** | 内置现状面板 `/panel`、独立设置面板与 3D 记忆星图 | 记忆条数、运行状态、守夜/身份配置全部可视化管理 |
 
-| 工具 | 动作 | 干什么 |
-|---|---|---|
-| `fish_memory` | `query` `recall` `timeline` `origin` `meaning` `events` `image` | 查记忆、翻时间线、追出处、认图 |
-| `fish_note` | `remember` `learn` `annotate` `link` `alias` `rules` `flow` | 记识海、记学习、挂指针、挂别名、收规矩 |
-| `fish_check` | `check` `health` `perceive` `self` `now` `presence` `watch` | 发言前自查、体检、感知、看钟、看主人在不在、守夜 |
-| `fish_want` | `want` `goal` | 意愿与目标 |
-| `fish_sticker` | `pick` `stats` `tag` `view` `keep` | 表情包 |
-| `fish_sticker_view` | `list` `next` `view` | 看表情包本体（返回图片，故单独保留） |
-| `fish_shihai` | `mood` `guard` `link` `mend` `draft` `seen` `experience` `affinity` | 识海、心情、好感度 |
-| `fish_life` | `life_now` `life_set` `life_event` `together_recall` `together_note` `together_thread` `together_resolve` | 作息、一起做过的事、话头 |
-
-> 工具面是**故意压到 8 个**的：动作多、工具少。46 个独立工具时，光工具定义就吃掉 9,369 token/次；压成 8 个动作化工具后是 5,358 —— **省 4,011 token/次（−42.8%）**。43 个动作全部逐条真入口验过，0 失败。
+> [!TIP]
+> **v0.4.0 重点升级**：新增事务写盘与账本恢复体系、冷库停用词过滤（拦截高频口水词误触发冷库解压）、假场子严格过滤（`scopeStrict`）、后台审查队列与并发降载（并发 `3 → 1` 更护 API），以及独立可视化设置面板——**能力大幅增强，而每轮注入上限与后台 Token 消耗与 v0.3.1 持平**。
 
 ---
 
-## 安装（三步）
+## 🧠 工作原理
 
-前提：已装 Coo（Coopanion），WebUI 能打开。
+```mermaid
+flowchart LR
+    A["💬 对话发生"] --> B["📝 记忆打包<br/>她的话 + 前后各3句 ≤600字"]
+    B --> C["🔒 事务落盘 & 账本<br/>entries.jsonl + 别名钩子(ask)"]
+    C --> D["❄️ 14天热窗自动下沉<br/>冷归档压缩存储"]
 
-**1. 装包** —— WebUI →「扩展」页 → 按包名安装：
-
+    Q["🔍 触发回忆 / 查询"] --> R1["1️⃣ 别名钩子 & 原话直查"]
+    R1 -->|命中| HIT["✅ 直接端出原话与出处"]
+    R1 -->|未命中| R2["2️⃣ 关键词 + 场子隔离检索"]
+    R2 -->|仍需深挖 & 非停用词| R3["3️⃣ 冷库按需解压回捞"]
+    R2 -->|命中| HIT
+    R3 -->|命中| HIT
+    R3 -->|无匹配| MISS["🚫 明说没记过（绝不凑数）"]
 ```
+
+### 为什么写记忆要带 `ask`？
+`ask` = **「以后我会怎么问这件事」**（1～3 个口语说法，每个 2～20 字）。  
+光把话存下来不够，还得记住未来会用什么说法去找它。写入时 `ask` 会同步登记进「记忆钩子目录」；查询时先查钩子，命中直接端出正文——不靠向量打分碰运气。
+
+---
+
+## ⚡ 三步快速安装
+
+> **前提**：已安装 Coo（Coopanion）且 WebUI 可正常打开，本机 `Node >= 22`。无需 Ollama、无需任何 Embedding 模型或额外 API Key。
+
+### 第 1 步：安装扩展包
+打开 Coo WebUI → **「扩展」**页 → 按包名安装：
+
+```text
 cortico-world-fishtools
 ```
 
-（也可以本地装：在 `data/extensions/package.json` 的 `dependencies` 里加
-`"cortico-world-fishtools": "file:<解压路径>"`。）
+<details>
+<summary>或者使用本地目录安装</summary>
 
-**2. 打开世界并填身份** —— 编辑 `data/home/companion/config.json`：
+在 `data/extensions/package.json` 的 `dependencies` 中添加：
+
+```json
+"cortico-world-fishtools": "file:<你的解压路径>"
+```
+
+</details>
+
+### 第 2 步：启用世界并配置身份表（`identity`）
+
+编辑 `data/home/companion/config.json`：
 
 ```json
 {
   "worlds": {
     "fishtools": {
       "enabled": true,
-      "memory": { "dir": "<你的记忆目录，不填则用 workspace/memory>" },
+      "memory": {
+        "dir": "<可选：自定义记忆目录，不填默认使用 workspace/memory>"
+      },
       "identity": {
         "selfQQ": "机器人自己的 QQ 号",
-        "selfNames": ["她在各平台可能出现的显示名"],
+        "selfNames": ["她在各平台可能出现的昵称/群名片"],
         "ownerQQ": "主人的 QQ 号",
         "ownerNames": ["主人在各平台的昵称"],
-        "starpost": "（可选）星邮里的账号 id",
+        "starpost": "（可选）星邮账号 id",
         "bilibili": "（可选）B 站账号 id"
       }
     }
@@ -78,184 +103,155 @@ cortico-world-fishtools
 }
 ```
 
-**3. 重启 Coo** —— 日志里出现这一行就算起来了：
+> [!IMPORTANT]
+> **身份表（`identity`）是最关键的一步！**  
+> 鱼脑按「谁说的」来切分记忆归属：**宁可不认，也不乱认**。`selfQQ` / `selfNames` 漏填会导致她自己的话被当成路人；`ownerQQ` / `ownerNames` 漏填会导致主人的话无法正确归属。
 
-```
+### 第 3 步：重启 Coo 并确认启动
+
+重启后在 `core.log` 中看到以下日志即代表运行成功：
+
+```text
+[鱼脑·星图] http://127.0.0.1:17789/ 已起
 World 已启动: fishtools
 ```
 
-> **不需要** Ollama、不需要 bge-m3、不需要任何 API key、不需要联网。
-
 ---
 
-## 身份表（identity）——最重要的一步
+## 🧪 第一次自检（4 条命令验真）
 
-鱼脑靠「谁说的」来分记忆。**不填就谁都不认**（宁可不认，也不乱认）。
-
-| 字段 | 说明 | 填错的后果 |
-|---|---|---|
-| `selfQQ` | 机器人自己的 QQ 号 | 她自己的话被当成别人 → 以后查不到 |
-| `selfNames` | 她的名字/昵称，**包括群里显示的名字** | 同上（早期没存 QQ 号的旧数据尤其依赖这个） |
-| `ownerQQ` | 主人的 QQ 号 | 主人的话被算进别人的记忆 |
-| `ownerNames` | 主人的名字/昵称 | 同上 |
-
-想确认它认到的是谁：`fish_check({"action":"health"})` 的体检输出会打印当前身份。
-
----
-
-## 第一次自检（复制粘贴就能跑）
-
-1. 工具在不在：
+按顺序调用以下 4 个工具动作，全部通过即安装无误：
 
 ```jsonc
-{"name":"fish_check","args":{"action":"health"}}
-```
+// 1. 体检并核对已识别的身份表
+{"name": "fish_check", "args": {"action": "health"}}
 
-2. 能不能写（注意 `ask` 是必带项，见下节）：
-
-```jsonc
-{"name":"fish_note","args":{
-  "action":"remember",
-  "gist":"这是一条测试记忆",
-  "ask":["测试","这条还在吗"]
+// 2. 写入一条带 ask 钩子的测试记忆
+{"name": "fish_note", "args": {
+  "action": "remember",
+  "gist": "这是一条测试记忆",
+  "ask": ["测试", "这条还在吗"]
 }}
+
+// 3. 用口语别名翻回刚才的记忆
+{"name": "fish_memory", "args": {"action": "query", "query": "这条还在吗"}}
+
+// 4. 读取时间线
+{"name": "fish_memory", "args": {"action": "timeline"}}
 ```
-
-3. 按别名能不能翻回来（第 2 步会回一个句柄，形如 `#1u4`）：
-
-```jsonc
-{"name":"fish_memory","args":{"action":"query","query":"这条还在吗"}}
-```
-
-4. 时间线读不读得到：
-
-```jsonc
-{"name":"fish_memory","args":{"action":"timeline"}}
-```
-
-四条都对，就算装好了。
 
 ---
 
-## 为什么写记忆必须带 `ask`
+## 🛠️ 工具与动作一览
 
-`ask` = **「以后我会怎么问这件事」**，1~3 个说法，每个 2~20 字。
+全世界刻意收口为 **8 个工具、43 个动作**，全部经真实入口逐条验证通过：
 
-这是本包跟别的记忆世界最不一样的地方：光把话存下来不够，还得知道**以后会用什么说法去找它**。写入时把 `ask` 一起记进「记忆钩子目录」，查询时先查钩子，命中就直接把正文端出来——不靠打分碰运气。
-
-没带 `ask` 不会被拒（只回一条红字提醒），但下次大概率查不回来。
+| 工具 | 包含动作 | 核心职责 |
+| :--- | :--- | :--- |
+| `fish_memory` | `query` `recall` `timeline` `origin` `meaning` `events` `image` | 查记忆、翻时间线、追出处、以图认图 |
+| `fish_note` | `remember` `learn` `annotate` `link` `alias` `rules` `flow` | 写识海、记学习、挂指针、挂别名、收规矩 |
+| `fish_check` | `check` `health` `perceive` `self` `now` `presence` `watch` | 发言前自查、体检、感知、看钟、看主人在不在、守夜 |
+| `fish_want` | `want` `goal` | 意愿与长期目标 |
+| `fish_sticker` | `pick` `stats` `tag` `view` `keep` | 表情包挑选、打标与统计 |
+| `fish_sticker_view` | `list` `next` `view` | 查看表情包原图（独立保留以返回图片） |
+| `fish_shihai` | `mood` `guard` `link` `mend` `draft` `seen` `experience` `affinity` | 识海管理、心情状态与好感度 |
+| `fish_life` | `life_now` `life_set` `life_event` `together_recall` `together_note` `together_thread` `together_resolve` | 作息节律、共同经历与未完话头 |
 
 ---
 
-## 旧记忆怎么导入
+## 🌌 可视化面板与 3D 星图
 
-鱼脑吃的是「每天一个 `.md` 流水」的结构（跟官方 Coo 的 `workspace/memory/<YYYY-MM-DD>/*.md` 一致：`时间线.md`、`桌宠-local.md`、`群-xxx.md`、`私聊-xxx.md`）。
+装好后在 WebUI 世界卡片中可直接进入（端口由 `worlds.fishtools.starPort` 控制，默认 `17789`）：
 
-**最省事的接法**：把日期目录整个复制进 `workspace/memory/`（要整个目录，别只拷单个文件），重启后它会自动扫最近 3 天。
+- **鱼脑现状面板** `http://127.0.0.1:17789/panel`：实时读取本机文件，展示功能进度、数据总览与最近事件，零估算；
+- **3D 记忆星图** `http://127.0.0.1:17789/`：交互式 3D 记忆库可视化，切后台标签页自动休眠刷新，不白占显卡；
+- **独立设置面板**：`v0.4.0` 新增可视化配置页，支持直接配置守夜（`watch`）、身份（`identity`）与召回参数。
 
-更早的历史用命令导一次：
+---
+
+## 📊 Token 与性能实测
+
+| 指标项 | 实测数值 | 说明 |
+| :--- | :--- | :--- |
+| 8 个动作化工具定义 | **5,358 tokens** | 相比 46 个独立工具（9,369 tokens）**每轮省 4,011 tokens（−42.8%）** |
+| 每轮自动注入上限 | **≤ 1,200 字符** | 约 560～750 tokens，与 v0.3.1 持平，绝不无限膨胀 |
+| 每次主动查询记忆 | **0 tokens** | 纯本地检索，不调任何大模型或 Embedding API |
+| 后台入库审查并发 | **1（批大小 20）** | `v0.4.0` 由并发 3 降为 1，失败进暂存队列，避免触发 API 限流 |
+
+---
+
+## 📚 进阶指南与设计取舍
+
+<details>
+<summary><b>📥 如何导入旧聊天记录 / 历史记忆？</b></summary>
+
+鱼脑直接兼容 Coo 官方的按日 `.md` 目录结构（`workspace/memory/<YYYY-MM-DD>/*.md`，如 `时间线.md`、`桌宠-local.md`、`群-xxx.md`、`私聊-xxx.md`）。
+
+- **最近 3 天**：把整个日期目录放进 `workspace/memory/`，重启自动扫描；
+- **更早的历史记录**：用内置命令行一键导入（自动去重、写库前自动备份、不改原 `.md` 文件）：
 
 ```bash
-# 先干跑，只看统计，不写库
-npx cortico-world-fishtools import-memory --dir "D:/coo/data/home/companion/workspace/memory" --dry-run
+# 先试跑看统计，不写库
+npx cortico-world-fishtools import-memory --dir "<你的 workspace/memory 路径>" --dry-run
 
-# 确认没错再真导（写库前自动备份 entries.jsonl）
-npx cortico-world-fishtools import-memory --dir "D:/coo/data/home/companion/workspace/memory"
+# 确认无误后正式导入
+npx cortico-world-fishtools import-memory --dir "<你的 workspace/memory 路径>"
 ```
 
-它会：
+*实测吞吐：14 天 / 103 个 Markdown / 45,083 非空行 → 解析入库 19,736 条，自动生成 `导入报告-<日期>.md`。*
 
-- 认 5 种常见的流水行写法（`- HH:MM:SS 〔场子〕 **说话人**：正文` 等）；
-- 产出 `{id, t, text, region:"episode", tags:["导入"], src:{file,line,speaker,chat}}`；
-- 按 id 去重（重复跑不会写两遍）；
-- 写库前自动备份，跑完出一份 `导入报告-<日期>.md`；
-- **不动你原来的 md 文件**。
+</details>
 
-实测口径：14 天 / 103 个 md / 45,083 非空行 → 解析出 19,736 条（太短的跳过 161）。
+<details>
+<summary id="设计取舍为什么不用向量"><b>🧭 设计取舍：为什么不用向量检索？</b></summary>
 
----
+我们在真实中文口语对话上完整实测过向量方案：
+1. **换个说法一样捞不准**：10 道口语改写题，纯向量 Top-3 仅命中 **1/5**；
+2. **区分度倒挂**：随机 780 对样本里，无关噪音余弦相似度高达 `0.60～0.74`，真正目标却只有 `0.45～0.61`；
+3. **重型依赖成本高**：几百 MB～1 GB 模型常驻内存，对轻量化桌宠负担太重。
 
-## 面板与星图
+因此鱼脑坚定选择 **原话直查（10/10）→ 别名钩子 → 关键词 + 场子隔离 → 查不到直接明说**，轻快、可控、可追溯。
 
-装好后 WebUI 的世界卡片上会多两条链接：
+</details>
 
-- `http://127.0.0.1:<端口>/panel` —— **鱼脑现状**：功能进度 12 项 / 数据总览 10 项 / 最近 20 条事件，全部从本机文件实时读，不做估算；
-- `http://127.0.0.1:<端口>/` —— **3D 星图**：记忆库可视化。
+<details>
+<summary id="常见问题"><b>❓ 常见问题（FAQ）</b></summary>
 
-端口在 `worlds.fishtools.starPort`（默认 `17789`）。
+- **Q：装完工具没出现？**  
+  在 Coo 的 `core.log` 中搜索 `World 已启动: fishtools`；若未出现，往前翻看 `Cannot find module`（常见于目录只读或依赖未完整安装）。
+- **Q：刚记的东西查不到？**  
+  写入时务必带上 `ask` 口语别名，或用 `fish_memory({"action":"timeline"})` 按时间直接翻查。
+- **Q：macOS / Linux 能用吗？**  
+  核心逻辑为纯 TypeScript / Node.js，跨平台可用。仅 `presence`（键鼠空闲）和 `image`（图片感知哈希）依赖 Windows 小工具；在非 Windows 系统上这两个动作会优雅降级提示，其余全部功能不受影响。
+- **Q：记忆库会越来越大吗？**  
+  支持 14 天热窗口与冷归档压缩，老条目自动下沉；`fish_check({"action":"health"})` 可随时查看活跃与冷归档体量。
 
----
-
-## 它占多少上下文（实测）
-
-| 项 | token |
-|---|---|
-| 8 个工具的定义 | 5,358 |
-| 宿主前缀里属于它的那一段 | ≈1,468 |
-| 每次问记忆额外消耗 | **0**（纯本地，不调模型） |
-
-对照 46 个独立工具时的 9,369 token，**省 42.8%**。
+</details>
 
 ---
 
-## 设计取舍（为什么这么干）
+## 🔒 数据存储与隐私
 
-**1. 为什么不用向量？** 我们真做过，也真测过：
-
-- 线上从未真正执行过（召回路径要 `queryVec`，全仓只有两处传，传的还是写死的固定串）；
-- 强行接进去：10 道「换个说法问同一件事」的题，**纯向量 top3 只中 1/5**；
-- 随机 780 对相似度里，乱入条目 cos 0.60～0.74、真目标 0.45～0.61，**区分度是反的**；
-- 语义补位、句子级索引、IDF、稀有字、小模型改写查询，全试过，最好 1/10。
-
-所以现在走三条硬路：**原话直查（10/10）→ 关键词直查 → 查不到就换问法**。
-
-**2. 为什么以「她的话」为锚？** 因为那才是「她的记忆」。别人的碎话只作为上下文附在她那句话旁边（`〔前〕…〔后〕…`，≤600 字），不单独占一条。
-
-**3. 为什么只有 8 个工具？** 工具数量直接变成每次请求的固定成本；动作合并后模型一次仍调得对。
-
-**4. 为什么查不到就明说？** 宁可说「库里没有对齐的」，也不返回几条不相干的凑数——凑数会让下一轮判断建立在错误前提上。
+- **纯文本本地存储**：所有数据全部落在你本机的 `memory/` 目录（`entries.jsonl`、`shihai/`、`phash.jsonl` 等），可随时备份、迁移或 diff；
+- **零遥测 · 不外传**：除 Coo 自身配置的模型接口外，本扩展不发起任何外部网络请求；
+- **发版隐私门禁**：发版前强制执行隐私扫描，源码中绝不包含任何真实姓名、QQ 号、API Key 或本机绝对路径。
 
 ---
 
-## 数据在哪 / 隐私
+## 🌐 English
 
-- 数据全在你自己的 `memory/` 目录：`entries.jsonl`（记忆单元）、`shihai/`（识海）、`phash.jsonl`（图片指纹）等，都是纯文本，可备份、可删除、可 diff；
-- **不联网**：除了 Coo 自己的模型调用，本包不发起任何外部请求；
-- 不采集遥测；
-- 发版脚本带隐私扫描：包里出现真实姓名 / QQ 号 / 本机绝对路径就**拒绝出包**。
+**FishTools (`cortico-world-fishtools`)** is a local-first long-term memory and recall world for [Coo (Coopanion)](https://coopanion.app).
 
----
+- **Zero Embedding Models**: Requires only `Node >= 22`. No Ollama, no model downloads, no extra network calls, and zero extra tokens per memory query.
+- **Anchored on Her Own Words**: Packs each of the agent's utterances with ±3 lines of context (≤600 chars) and supports spoken alias hooks (`ask`) for verbatim-first retrieval.
+- **8 Tools, 43 Actions**: Deliberately consolidated from 46 tools down to 8, cutting **4,011 tokens (−42.8%)** per request.
+- **v0.4.0 Reliability Upgrades**: Transactional writes with ledger/backup/restore, cold-archive stopword filtering to eliminate redundant gzip reads, strict scope filtering, deferred judge queue (`concurrency: 1`), and a standalone settings panel.
+- **100% Local & Auditable**: Plain-text JSONL/JSON storage on disk with zero telemetry.
 
-## 常见问题
-
-**Q：装完工具没出现？**
-在 Coo 的 `core.log` 里搜 `World 已启动: fishtools`；没有就往前翻 `Cannot find module`（常见于把包放在只读位置，或依赖没装全）。
-
-**Q：查不到刚记的东西？**
-写的时候带 `ask`；或者用 `fish_memory({"action":"timeline"})` 按时间翻。
-
-**Q：非 Windows 能用吗？**
-核心逻辑是纯 JS。只有两个小件用了 Windows 原生调用：`presence`（`tools/idle.ps1` + `tools/idle.dll`，读键鼠空闲）和 `image`（`tools/imghash.ps1`，算图片指纹）。这两件不可用时，对应动作返回一句说明，其它功能不受影响。
-
-**Q：记忆会不会越滚越大？**
-会。`fish_memory` 的 `health` 动作会报「活跃 / 下沉」条数；超过软线后老条目自动下沉（默认 14 天热窗口），冷存档可再压缩。
+Install `cortico-world-fishtools` from Coo's Extensions page, configure `worlds.fishtools.identity`, and restart Coo.
 
 ---
 
-## English
+## 📄 许可证
 
-**Fish-brain** (`cortico-world-fishtools`) is a long-term memory + recall world for [Coo](https://coopanion.app).
-
-- **Zero embedding model.** No Ollama, no model download, no network. Retrieval is lexical + frequency + time-decay, plus a per-memory "alias hooks" table.
-- **Anchored on the agent's own words.** Each memory unit is one of her utterances plus up to three lines of context on each side, packed into ≤600 chars.
-- **8 tools, 43 actions.** Merged on purpose: 4,011 fewer tokens per request (−42.8%) than 46 separate tools.
-- **Verbatim-first retrieval.** Asking with her exact words hits by construction; paraphrases fall back to keyword search; when nothing matches it says so instead of returning noise.
-- **Everything local.** Plain-text JSONL/JSON on disk; no telemetry; a privacy scanner blocks accidental PII in releases.
-
-Install: add `cortico-world-fishtools` in Coo's extension page, set `worlds.fishtools.identity`, restart Coo.
-
----
-
-## 许可证
-
-MIT。见 [LICENSE](./LICENSE)。
+[MIT](./LICENSE) © fish-brain contributors

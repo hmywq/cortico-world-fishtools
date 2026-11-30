@@ -16,19 +16,20 @@
 
 import type { Entry } from './store.ts';
 import { inWindow, type TimeWindow } from './timequery.ts';
-import { buildSearchIndex, isNoteEntry, notesWanted, search, stableKey, type Hit, type SearchIndex } from './search.ts';
+import { buildSearchIndex, currentSearchIndex, lexicalRevision, isNoteEntry, notesWanted, search, stableKey, type Hit, type SearchIndex } from './search.ts';
 import { bigrams, normForEcho, sharedBigrams } from './gate.ts';
 import { isMetaTalk } from './metatalk.ts';
 
-const dfCache = new WeakMap<Entry[], Map<string, number>>();
+const dfCache = new WeakMap<Entry[], {revision:string;value:Map<string, number>}>();
 
 /** bigram → 文档频次（按 entries 数组缓存，数组同一实例只算一次） */
 export function dfTable(entries: Entry[]): Map<string, number> {
   const hit = dfCache.get(entries);
-  if (hit) return hit;
+  const available=entries.filter(e=>!e.invalid&&!e.hidden),revision=lexicalRevision(available);
+  if (hit?.revision===revision) return hit.value;
   const df = new Map<string, number>();
-  for (const e of entries) for (const g of bigrams(String(e.text || '').slice(0, 200))) df.set(g, (df.get(g) || 0) + 1);
-  dfCache.set(entries, df);
+  for (const e of available) for (const g of bigrams(String(e.text || '').slice(0, 200))) df.set(g, (df.get(g) || 0) + 1);
+  dfCache.set(entries, {revision,value:df});
   return df;
 }
 
@@ -43,11 +44,12 @@ export function dfTable(entries: Entry[]): Map<string, number> {
  *
  * 成本：建表 O(n × 大字数)，只在 entries 数组实例第一次用时建（和 dfTable 同一条缓存策略）。
  */
-const literalIdxCache = new WeakMap<Entry[], Map<string, Entry[]>>();
+const literalIdxCache = new WeakMap<Entry[], {revision:string;refs:Entry[];value:Map<string, Entry[]>}>();
 
 export function literalPostings(entries: Entry[]): Map<string, Entry[]> {
   const hit = literalIdxCache.get(entries);
-  if (hit) return hit;
+  const revision=lexicalRevision(entries.filter(e=>!e.invalid&&!e.hidden));
+  if (hit?.revision===revision && hit.refs.length===entries.length && hit.refs.every((e,i)=>e===entries[i])) return hit.value;
   const idx = new Map<string, Entry[]>();
   for (const e of entries) {
     if (!e || e.invalid || e.hidden) continue;
@@ -62,7 +64,7 @@ export function literalPostings(entries: Entry[]): Map<string, Entry[]> {
       else idx.set(g, [e]);
     }
   }
-  literalIdxCache.set(entries, idx);
+  literalIdxCache.set(entries, {revision,refs:entries.slice(),value:idx});
   return idx;
 }
 
@@ -77,6 +79,35 @@ export type PoolOpts = {
   stripEcho?: boolean;
   /** 覆盖度门槛（默认 0.25） */
   covMin?: number;
+  /**
+   * 覆盖度的用法：
+   *  · 'filter'（默认，旧行为）—— cov < covMin 直接丢；
+   *  · 'rank' —— 只当排序信号，不丢人（下游闸门自己决定要不要）。
+   * 为什么要有 'rank'：实测（68 题 fixture）covMin 0.25 时召回出池只剩 2.5 条，
+   * 覆盖度不高的真命中（B 报告里的 P@2 22.2% 那批）在进闸门之前就被筛掉了。
+   */
+  covMode?: 'filter' | 'rank';
+  /**
+   * 把 cov 融回 `final` 的权重（0 = 不融，默认；1 = final 完全等于 cov）。
+   * 为什么：coverageRank 只重排不重写 final，候选的 final 仍是 `0.35*lex*…` 的原始分
+   * （实测真命中 0.03~0.11），下游 autoMinScore 0.25 的地板会把它们全部压掉。
+   * cov 是「覆盖了这句消息多少信息量」的归一化分，比原始 BM25 分更适合当注入置信度。
+   */
+  covScore?: number;
+  /** 召回池深池下限：cap 至少放到这么多条，好让下游闸门有东西可挑（默认不启用） */
+  gatePool?: number;
+  /**
+   * 原话直查（整句包含查询 → 置顶 final 0.99）是否生效，默认是。
+   * 自动注入那条路上它没意义：她刚说的话必然整句命中自己，置顶之后又被回声闸丢掉，
+   * 白占 cap 名额。手动检索（fish_memory）必须留着，否则「她查不到自己说过的话」的老毛病回来了。
+   */
+  exactLookup?: boolean;
+  /**
+   * 近重复折叠阈值（bigram Jaccard，0=关，默认关；建议 0.8）。
+   * 实测：私聊里同一件事常连着说好几遍（「我闺女…」系列 8 条），它们互相挤占 cap，
+   * 真命中被压到 #5~#6。折叠后同一段废话只占一个名额。
+   */
+  dedupe?: number;
   /** 最终留几条（默认 2） */
   cap?: number;
   /** 现成索引，省一次建索引 */
@@ -371,8 +402,7 @@ export function defaultIndex(entries: Entry[]): SearchIndex {
   // `FISH_NOIDXCACHE=1` 只给对照实验用（复现"每次调用重建索引"的旧开销）
   if (process.env.FISH_NOIDXCACHE === '1') return buildSearchIndex(entries);
   const hit = indexCache.get(entries);
-  if (hit) return hit;
-  const idx = buildSearchIndex(entries);
+  const idx = currentSearchIndex(entries,hit);
   indexCache.set(entries, idx);
   return idx;
 }
@@ -382,7 +412,7 @@ export function recallPool(entries: Entry[], query: string, opts: PoolOpts = {})
   const poolTopK = opts.poolTopK ?? 12;
   const rareTopK = opts.rareTopK ?? 5;
   const rareMaxDf = opts.rareMaxDf ?? 8;
-  const index = opts.index ?? defaultIndex(entries);
+  const index = opts.index ? currentSearchIndex(entries,opts.index) : defaultIndex(entries);
   const queries = [...new Set([query, ...(opts.queries ?? [])].map((q) => String(q ?? '').trim()).filter(Boolean))];
   if (queries.length === 0 || index.byId.size === 0) return [];
   const merged = new Map<string, Hit>();
@@ -514,15 +544,30 @@ function recallPoolOne(
     .filter((h) => !isBlobHit(h));
 }
 
-/** 剔掉「这条消息自己」：归一后相等/互相包含，或 bigram Jaccard ≥ 0.8 */
-export function stripEchoHits(hits: Hit[], query: string): Hit[] {
+/**
+ * 剔掉「这条消息自己」：归一后相等/互相包含，或 bigram Jaccard ≥ 0.8
+ *
+ * `tail:true` 是**收尾**剔除（在三条置顶直查之后跑，见 recallReranked 末尾）用的更严口径：
+ * 这时命中可能是"只是一句话里带上了这句 query"的真记忆 —— 最典型的是一条命题
+ * `群里讨论“歪日忒仙人，老跟住念啥嘞”的出处…`（query 正好是其中那句引语），
+ * 按包含关系剔掉就把 63 题里 Q10 唯一一条注入干掉了（W14 bench 实测：注入题数 2→1、空手率 96.8→98.4）。
+ * 所以收尾档要求被包含的那句**占较长一方一半以上**（近似"整条就是这句话"）；
+ * 进池档（pool）仍用宽松口径不动。
+ */
+export function stripEchoHits(hits: Hit[], query: string, opts: { tail?: boolean } = {}): Hit[] {
   const qn = normForEcho(query);
   const qg = bigrams(qn);
   return hits.filter((h) => {
     const tn = normForEcho(String(h.text || ''));
     if (!tn) return true;
     if (tn === qn) return false;
-    if (qn.length >= 8 && (tn.includes(qn) || qn.includes(tn))) return false;
+    if (qn.length >= 8 && (tn.includes(qn) || qn.includes(tn))) {
+      if (!opts.tail) return false;
+      // 收尾档：包含的那一方必须占较长一方的一半以上，才算"这条就是这句话"
+      const shorter = Math.min(qn.length, tn.length);
+      const longer = Math.max(qn.length, tn.length);
+      if (shorter / longer >= 0.5) return false;
+    }
     const tg = bigrams(tn);
     const sh = sharedBigrams(qg, tg);
     return sh / (qg.size + tg.size - sh || 1) < 0.8;
@@ -619,7 +664,15 @@ export function coverageRank(
   query: string,
   covMin = 0.25,
   extraQueries: string[] = [],
-  opts: { idfCap?: number; coreFallback?: boolean; skeleton?: string } = {}
+  opts: {
+    idfCap?: number;
+    coreFallback?: boolean;
+    skeleton?: string;
+    /** 'filter'（默认）按 covMin 丢人；'rank' 只排序不丢人 */
+    covMode?: 'filter' | 'rank';
+    /** >0 时把 cov 融回 final（0..1 权重） */
+    covScore?: number;
+  } = {}
 ): Hit[] {
   if (hits.length === 0) return [];
   const df = dfTable(entries);
@@ -685,8 +738,21 @@ export function coverageRank(
     const termScore = termIdf / Math.sqrt(Math.max(4, [...text].length));
     return { h, cov, termScore };
   });
+  // 🆕 cov 作为**排序信号**（covMode='rank'）或**注入置信度**（covScore>0）时的收尾处理。
+  //    · 默认两个都不开 → 逐字节等价旧行为（filter + 不改 final）。
+  const covMode = opts.covMode === 'rank' ? 'rank' : 'filter';
+  const covScoreW = Math.max(0, Math.min(1, Number(opts.covScore ?? 0)));
+  const rawMax = scored.reduce((m, x) => Math.max(m, Number(x.h.final ?? 0)), 0) || 1;
   return scored
-    .filter((x) => x.cov >= covMin)
+    .filter((x) => (covMode === 'rank' ? true : x.cov >= covMin))
+    .map((x) => {
+      (x.h as Hit & { cov?: number }).cov = Number(x.cov.toFixed(4));
+      if (covScoreW > 0) {
+        const rawRatio = Number(x.h.final ?? 0) / rawMax;
+        (x.h as Hit).final = Number((covScoreW * x.cov + (1 - covScoreW) * rawRatio).toFixed(4));
+      }
+      return x;
+    })
     .sort((a, b) => {
       const d = b.cov - a.cov;
       if (d !== 0) return d;
@@ -705,6 +771,29 @@ export function coverageRank(
     .map((x) => x.h);
 }
 
+/** 近重复折叠：与前面某条 bigram Jaccard ≥ thr 的候选直接丢掉（同一段话只说一次） */
+function dedupeNearDupes(hits: Hit[], thr: number): Hit[] {
+  if (!(thr > 0) || thr >= 1) return hits;
+  const out: Hit[] = [];
+  const bags: Set<string>[] = [];
+  for (const h of hits) {
+    const b = bigrams(String(h.text || ''));
+    if (!b.size) { out.push(h); continue; }
+    let dup = false;
+    for (const s of bags) {
+      if (!s.size) continue;
+      let inter = 0;
+      for (const x of b) if (s.has(x)) inter += 1;
+      const j = inter / (b.size + s.size - inter);
+      if (j >= thr) { dup = true; break; }
+    }
+    if (dup) continue;
+    bags.push(b);
+    out.push(h);
+  }
+  return out;
+}
+
 /** 完整流程：多路召回 → 剔回声 → 覆盖度重排 → **展示前纠正（下沉后的四条）** → 截断到 cap */
 export function recallReranked(entries: Entry[], query: string, opts: PoolOpts = {}): RerankResult {
   const pool = recallPool(entries, query, opts);
@@ -712,7 +801,9 @@ export function recallReranked(entries: Entry[], query: string, opts: PoolOpts =
   // 只在**往上下文注入**那条路显式传 stripEcho:true 时才剔回声；检索本身必须能返回原话条目。
   const stripped = opts.stripEcho === true ? stripEchoHits(pool, query) : pool;
   const correctOpts = opts.correct ?? {};
-  const cap = opts.cap ?? 2;
+  // 🆕 深池：注入端只留 cap 条，但**召回**该多给几条让下游闸门挑（gatePool）。
+  //    实测：covMin 0.25 时 cap=2 让召回层直接只剩 2.5 条候选，闸门无从挑选。
+  const cap = Math.max(Math.max(1, Number(opts.cap ?? 2)), Math.max(0, Number(opts.gatePool ?? 0)));
   const log = opts.log ?? ((m: string) => {
     // 默认静默；`FISH_DEBUG_COV=1` 时打到 console.debug，方便本机复盘（生产建议由 world 传 log）
     if (process.env.FISH_DEBUG_COV === '1') console.debug(m);
@@ -728,7 +819,12 @@ export function recallReranked(entries: Entry[], query: string, opts: PoolOpts =
     log(`[鱼脑·召回] covMin 降档 ${tiered.trace.from}→${tiered.trace.to}（长句 ${tiered.trace.queryLen} 字）`);
   }
   const rankWith = (cm: number) =>
-    coverageRank(entries, stripped, query, cm, opts.queries ?? [], { idfCap: opts.idfCap, coreFallback: opts.coreFallback });
+    coverageRank(entries, stripped, query, cm, opts.queries ?? [], {
+      idfCap: opts.idfCap,
+      coreFallback: opts.coreFallback,
+      covMode: opts.covMode,
+      covScore: opts.covScore,
+    });
 
   let covMin = tiered.covMin;
   let corrected = applyRecallCorrections(rankWith(covMin), query, correctOpts);
@@ -744,7 +840,7 @@ export function recallReranked(entries: Entry[], query: string, opts: PoolOpts =
   }
 
   // 最终排序结果（原本这里是「向量混合打分 ③」，2026-11-04 向量整条链路拆除后只保留字面排序）
-  let final: Hit[] = corrected;
+  let final: Hit[] = opts.dedupe ? dedupeNearDupes(corrected, Number(opts.dedupe)) : corrected;
 
   // 🎯 2026-10-30 深夜（Lead）：**别名直达置顶**。
   // 她在 `记忆钩子目录.md` 里亲手写了「别人可能怎么问」，那些别名比任何统计信号都硬。
@@ -799,7 +895,7 @@ export function recallReranked(entries: Entry[], query: string, opts: PoolOpts =
   let finalOut = final;
   try {
     const qn0 = normForEcho(query);
-    if (qn0.length >= 6) {
+    if (qn0.length >= 6 && opts.exactLookup !== false) {
       const exact: Hit[] = [];
       for (const e of entries) {
         const t = normForEcho(String((e as { text?: string }).text || ''));
@@ -847,10 +943,33 @@ export function recallReranked(entries: Entry[], query: string, opts: PoolOpts =
     }
   } catch { /* 短词直查失败不影响主路 */ }
 
+  /**
+   * 🆕 2026-11-10（W14）：回声剔除必须是**注入路的最后一道**。
+   *
+   * 上面三条「置顶」都跑在函数开头那次 stripEchoHits（进池剔）**之后**，各自都会把刚剔掉的同一条再塞回
+   * finalOut，且不看 stripEcho：
+   *   · 原话直查（≥6 字整句包含，final 0.99）—— 她刚说的话 6 字以上，必然整句包含 query 自己；
+   *   · 短词直查（2–3 字子串，final 0.92）；
+   *   · 别名 pinIds（final 1，`记忆钩子目录.md` 命中的条目）。
+   * 于是 `stripEcho:true` 在生产上等于没开：`test/recall-regression.test.mjs` 的
+   * 「stripEcho：查询本身就在库里时…」期望 0 条、实得 1 条（fail），根因就是这里。
+   *
+   * 这里收尾再剔一次。生产侧的实际影响（world.ts:1683-1702 自动回想主路同时传
+   * stripEcho:true 与 exactLookup:true）：回声条目不再占掉 cap 的位子，真记忆才有机会进来。
+   * 工具路/变体路/锚路传 stripEcho:false → 一个字都不动（能照常查回原话）。
+   */
+  let echoTail = 0;
+  if (opts.stripEcho === true) {
+    const before = finalOut.length;
+    finalOut = stripEchoHits(finalOut, query, { tail: true });
+    echoTail = before - finalOut.length;
+    if (echoTail > 0) log(`[鱼脑·召回] 收尾回声剔除 ${echoTail} 条（置顶直查带回来的）`);
+  }
+
   return {
     hits: finalOut.slice(0, cap),
     poolSize: pool.length,
-    echoStripped: pool.length - stripped.length,
+    echoStripped: pool.length - stripped.length + echoTail,
     covDropped: stripped.length - corrected.length,
     covMin,
     covTrace,

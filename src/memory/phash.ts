@@ -16,8 +16,9 @@
  * 为什么是 dHash 而不是更准的算法：没有解码库时它能用系统自带 GDI+ 算出来、对缩放/轻微改色稳，
  * 对「认得出同一张图」这个用途足够；真要更准再换 pHash/CLIP，接口不变。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import {existsSync} from 'node:fs';
+import {readEntriesSnapshot,transactEntries} from './txn.ts';
+import {isAbsolute,join} from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -85,31 +86,12 @@ export function hamming(a: string, b: string): number {
 }
 
 export function loadPhashes(file: string): PhashRecord[] {
-  if (!existsSync(file)) return [];
-  const out: PhashRecord[] = [];
-  let raw = '';
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return [];
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s) continue;
-    try {
-      const r = JSON.parse(s) as PhashRecord;
-      if (r && r.file && r.hash) out.push(r);
-    } catch {
-      /* 坏行跳过 */
-    }
-  }
-  return out;
+  return readEntriesSnapshot(file).entries.filter(r=>r.file&&r.hash) as PhashRecord[];
 }
 
 export function appendPhash(file: string, rec: PhashRecord): void {
-  const dir = dirname(file);
-  if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-  appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8');
+  const bytes=Buffer.from(JSON.stringify(rec)+'\n');
+  transactEntries(file,snapshot=>({raw:Buffer.concat([snapshot.rawBytes,snapshot.bytes&&snapshot.rawBytes.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),bytes])}));
 }
 
 /** 在已有记录里找「跟这个哈希像的」，按距离升序。 */
@@ -159,24 +141,7 @@ export function imageSeenFile(memoryDir: string): string {
 }
 
 function loadJsonl<T>(file: string): T[] {
-  if (!existsSync(file)) return [];
-  const out: T[] = [];
-  let raw = '';
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return [];
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s) continue;
-    try {
-      out.push(JSON.parse(s) as T);
-    } catch {
-      /* 坏行跳过 */
-    }
-  }
-  return out;
+  return readEntriesSnapshot(file).entries as T[];
 }
 
 /** 入库时记一张图：算哈希 + 落 image-seen.jsonl。同一张图（哈希距离 ≤ 阈值）只记第一次。 */

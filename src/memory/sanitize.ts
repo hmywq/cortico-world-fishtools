@@ -28,8 +28,46 @@ export type ScrubResult = {
 const RE_PHONE = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
 /** 身份证：留首 3 尾 2 */
 const RE_IDCARD = /(?<!\d)\d{17}[\dXx](?!\d)/g;
-/** 银行卡：16~19 位连续数字（QQ/群号最多 12 位，不会误伤），只留尾 4 */
-const RE_BANKCARD = /(?<!\d)\d{16,19}(?!\d)/g;
+/**
+ * 银行卡：16~19 位连续数字（QQ/群号最多 12 位，不会误伤），只留尾 4。
+ *
+ * 2026-11-10 收紧（89dd 评估 §3.3 / R6）：原来只排除「前一位是数字」，于是
+ * URL 路径里的内容站 id 也被当卡号打码 —— 知乎 `zhuanlan.zhihu.com/p/1983565967167599814`、
+ * 头条 `.../article/7642818379610407433/`、番茄 `.../page/7564065830518918169` 全被打成
+ * `***************9814`，正文损坏。实测 seen.jsonl 里 5 处 16~19 位长数字**全是** URL 路径 id，
+ * 没有一处是真卡号。
+ *
+ * 现在：前一位是 `/`、`:`、`.`、`_`、`-` 或字母的一律不碰（这些是 URL 路径 / 键值 / 版本号 / 下划线 id
+ * 的上下文，正常聊天里没人这么写银行卡），裸数字照旧打码。
+ * 仍然遵守本文件的老口径「宁可漏，不可把正常内容改成星号」。
+ */
+const RE_BANKCARD = /(?<![\d\/.:_\-A-Za-z])\d{16,19}(?!\d)/g;
+
+/**
+ * 账号级标识（2026-11-10 补，89dd §3.3）：`org_01M5P31TPKZPEMWNQH0HNYA84R` 这种
+ * 字母+数字混排的账号 id，之前一条规则都不覆盖，原样入库。opencode 控制台 URL 里带 7 行。
+ *
+ * 收紧口径（避免误伤英文词）：前缀后必须 ≥8 位、且这一串里**至少有一个数字**——
+ * `user_profile` / `team_member` / `org_chart` 这类正常的词一个数字都没有，不碰。
+ */
+const RE_ACCT_ID = /(?<![A-Za-z0-9])(?:org|user|team)_(?=[A-Za-z0-9]{8,})(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+/g;
+
+/**
+ * 本机地址 + 端口（2026-11-10 补，R8）：`127.0.0.1:19870`、`localhost:17789`。
+ * 端口指认「本机跑着什么服务」，要打；回环地址本身留着（不打的话 URL 就不成样子了）。
+ * 非回环的公网/内网 IP 连地址一起盖掉。
+ */
+const RE_IP_PORT = /(?<![\d.])((?:\d{1,3}\.){3}\d{1,3}):(\d{2,5})(?!\d)/g;
+const RE_LOCALHOST_PORT = /(?<![A-Za-z0-9.\-])(localhost):(\d{2,5})(?!\d)/gi;
+
+/**
+ * 本地绝对路径（2026-11-10 补，R8）：`file:///path/to/Coopanion/workspace/x.html`、`<local-path>\...`、
+ * `/home/xxx/...`。记忆里留着「盘符 + 目录」等于把她机器怎么摆的写进永久库。
+ * `file://` 整段盖；盘符也一起盖（不保留「记忆库在 E 盘」这条线索）。
+ */
+const RE_FILE_URL = /file:\/\/\/[^\s"'`<>|，。；、）】]*/gi;
+const RE_WIN_PATH = /(?<![A-Za-z0-9_.:\/])([A-Za-z]:[\\/][^\s"'`<>|，。；、）】]*)/g;
+const RE_POSIX_PATH = /(?<![A-Za-z0-9_.:\/])\/(?:Users|home|root|tmp|var|opt|mnt|private)\/[^\s"'`<>|，。；、）】]*/g;
 /** 「密码是 xxx / password: xxx」只留 label，值打星 */
 const RE_PASSWD = /((?:密码|口令|passwd|password|pwd)\s*(?:是|为|[:：=])\s*)(\S{4,})/gi;
 /**
@@ -78,6 +116,15 @@ export function scrubSensitive(input: string): ScrubResult {
   apply(RE_PASSWD, 'password', (m, label) => `${label}***`);
   apply(RE_TOKEN, 'token', (m, label) => `${label}***`);
   apply(RE_BARE_KEY, 'cloudkey', (m) => `${m.slice(0, 3)}***`);
+  // 2026-11-10 新增三类（顺序：路径最先，免得路径里的长数字被后一步当卡号）
+  apply(RE_FILE_URL, 'localpath', () => 'file:///[本地路径]');
+  apply(RE_POSIX_PATH, 'localpath', () => '[本地路径]');
+  apply(RE_WIN_PATH, 'localpath', () => '[本地路径]');
+  apply(RE_ACCT_ID, 'acctid', (m) => `${m.slice(0, m.indexOf('_') + 1)}***${m.slice(-3)}`);
+  apply(RE_IP_PORT, 'ipport', (m, host) =>
+    /^127\./.test(host) ? `${host}:****` : '***.***.***.***:****',
+  );
+  apply(RE_LOCALHOST_PORT, 'ipport', (m, host) => `${host}:****`);
   apply(RE_PHONE, 'phone', (m) => maskKeep(3, 4, m));
   apply(RE_IDCARD, 'idcard', (m) => maskKeep(3, 2, m));
   apply(RE_BANKCARD, 'bankcard', (m) => maskKeep(0, 4, m));

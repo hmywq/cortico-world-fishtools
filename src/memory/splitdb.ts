@@ -37,6 +37,9 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Entry } from './store.ts';
 import { normalizeLevel } from './store.ts';
 import { chatKey, type ChatAlias } from './chatalias.ts';
+import {transactEntries,snapshotFromBytes} from './txn.ts';
+import {isDeepStrictEqual} from 'node:util';
+import {withFileSetBarrier} from './file-set.ts';
 
 /** 热库窗口：近两周（与「分库」口径一致；不是检索参数，别和 decay 的 τ 混了）。 */
 export const DEFAULT_HOT_DAYS = 14;
@@ -248,20 +251,20 @@ export function planSplit(entries: Entry[], opts?: SplitOptions): SplitPlan {
 
 /**
  * 紧凑打包：省掉「等于默认值 / 恒为空」的字段。
- * 只省**能无损还原**的：`vec`（恒空数组）、`invalid:false`、`hidden:false`、`hits:0`、
- * `lastHitAt:''`、`valence:0`、`dupOf:null`、以及所有 `undefined`。
+ * 只省**能无损还原**的：`vec:[]`、`invalid:false`、`hidden:false`、`hits:0`、
+ * `lastHitAt:''`、`valence:0`、以及所有 `undefined`；显式 null 和非空向量原样保留。
  * 语义字段一个都不动 —— `unpackEntry()` 会把省掉的原值补回来。
  */
 export function packEntry(e: Entry): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(e as Record<string, unknown>)) {
-    if (v === undefined || v === null) continue;
-    if (k === 'vec') continue; // 恒空
+    if (v === undefined) continue;
+    if (k === 'vec' && Array.isArray(v) && v.length === 0) continue;
     if (k === 'invalid' && v === false) continue;
     if (k === 'hidden' && v === false) continue;
-    if (k === 'hits' && Number(v) === 0) continue;
+    if (k === 'hits' && v === 0) continue;
     if (k === 'lastHitAt' && v === '') continue;
-    if (k === 'valence' && Number(v) === 0) continue;
+    if (k === 'valence' && v === 0) continue;
     out[k] = v;
   }
   return out;
@@ -295,6 +298,9 @@ function ensureDir(p: string): void {
 
 /** 读一个冷库分片（`.jsonl` / `.jsonl.gz` 都认）。坏行跳过，不影响整个分片。 */
 export function readColdFile(file: string): Entry[] {
+ return withFileSetBarrier(file,()=>readColdFileUnlocked(file));
+}
+function readColdFileUnlocked(file:string):Entry[]{
   if (!existsSync(file)) return [];
   let text = '';
   try {
@@ -322,38 +328,33 @@ export function readColdFile(file: string): Entry[] {
  * 已存在就先读出来、按 id 合并 —— 所以重复跑迁移脚本不会重复堆条目（幂等）。
  */
 export function writeColdFile(file: string, incoming: Entry[]): { added: number; total: number; bytes: number } {
-  const gz = file.endsWith('.gz');
-  const exists = existsSync(file);
-  const old = exists ? readColdFile(file) : [];
-  const seen = new Set(old.map((e) => String(e.id)));
-  let added = 0;
-  const merged = [...old];
-  for (const e of incoming) {
-    const id = String(e.id);
-    if (!seen.has(id)) {
-      seen.add(id);
-      merged.push(e);
-      added += 1;
+  const captured=JSON.parse(JSON.stringify(incoming)) as Entry[];
+  const result=transactEntries(file,snapshot=>mergeColdBytes(file,snapshot.rawBytes,captured));
+  return{...(result.value as {added:number;total:number}),bytes:result.bytes};
+}
+
+/** Pure byte planner used by the recoverable hot/cold file-set transaction. */
+export function mergeColdBytes(file:string,source:Buffer,captured:Entry[]):{raw:Buffer;value:{added:number;total:number}}{
+    const gz=file.endsWith('.gz');
+    // A corrupt compressed source is an error, never an empty successful read.
+    const original=source.length?(gz?gunzipSync(source):source):Buffer.alloc(0);
+    const decoded=snapshotFromBytes(file,original),seen=new Map<string,Entry>();
+    for(const raw of decoded.entries){if(unpackEntry(raw)){const entry=raw as Entry;
+      const previous=seen.get(entry.id);if(previous&&!isDeepStrictEqual(packEntry(previous),packEntry(entry)))throw Error('COLD_ID_CONFLICT');seen.set(entry.id,entry);
+    }}
+    const fresh:Entry[]=[];
+    for(const entry of captured){
+      if(!unpackEntry(entry))throw Error('INVALID_COLD_ENTRY');
+      const previous=seen.get(entry.id);
+      if(previous){if(!isDeepStrictEqual(packEntry(previous),packEntry(entry)))throw Error('COLD_ID_CONFLICT');continue;}
+      seen.set(entry.id,entry);fresh.push(entry);
     }
-  }
-  ensureDir(file);
-  // 稳定排序：先按 t，再按 id —— 同一分片重复写出来的字节一致（便于 diff / 校验）
-  merged.sort((a, b) => String(a.t).localeCompare(String(b.t)) || String(a.id).localeCompare(String(b.id)));
-  const text = merged.map((e) => JSON.stringify(packEntry(e))).join('\n') + '\n';
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    const data = gz ? gzipSync(Buffer.from(text, 'utf8'), { level: 9 }) : Buffer.from(text, 'utf8');
-    writeFileSync(tmp, data);
-    renameSync(tmp, file);
-    return { added, total: merged.length, bytes: statSync(file).size };
-  } catch (err) {
-    try {
-      if (existsSync(tmp)) rmSync(tmp, { force: true });
-    } catch {
-      /* 清不掉也只是垃圾文件 */
-    }
-    throw err;
-  }
+    const value={added:fresh.length,total:seen.size};
+    if(!fresh.length)return{raw:source,value};
+    fresh.sort((a,b)=>String(a.t).localeCompare(String(b.t))||a.id.localeCompare(b.id));
+    const separator=original.length&&original.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0);
+    const bytes=Buffer.concat([original,separator,Buffer.from(fresh.map(entry=>JSON.stringify(packEntry(entry))).join('\n')+'\n')]);
+    return{raw:gz?gzipSync(bytes,{level:9}):bytes,value};
 }
 
 /**
@@ -431,6 +432,9 @@ export function loadColdMeta(memDir: string): Record<string, { names: string[]; 
 
 /** 冷库清单：扫 `cold/<会话>/<YYYY-MM>.jsonl[.gz]`，给出每片的条数与体积。 */
 export function loadColdIndex(memDir: string): Array<{ chat: string; slug: string; month: string; file: string; count: number; bytes: number }> {
+ return withFileSetBarrier(memDir,()=>loadColdIndexUnlocked(memDir));
+}
+function loadColdIndexUnlocked(memDir:string):Array<{ chat: string; slug: string; month: string; file: string; count: number; bytes: number }>{
   const root = join(memDir, COLD_DIR);
   if (!existsSync(root)) return [];
   const out: Array<{ chat: string; slug: string; month: string; file: string; count: number; bytes: number }> = [];
@@ -478,6 +482,7 @@ export function loadCold(
   memDir: string,
   filter?: { chat?: string; month?: string; months?: readonly string[]; alias?: ChatAlias; anchors?: readonly string[]; allChats?: boolean },
 ): Entry[] {
+ return withFileSetBarrier(memDir,()=>{
   const index = loadColdIndex(memDir);
   const wantChat = filter?.chat ? chatSlugOf(chatKey(filter.chat, filter.alias)) : '';
   const wantMonths = filter?.months?.length ? new Set(filter.months) : filter?.month ? new Set([filter.month]) : null;
@@ -498,6 +503,7 @@ export function loadCold(
     }
   }
   return out;
+ });
 }
 
 /**
@@ -540,6 +546,7 @@ export type ColdManifest = {
  * 为什么要两个 hash：分片 sha256 抓「文件被改动/截断」，id 集合 hash 抓「搬家漏了/多算了」。
  */
 export function coldSnapshot(memDir: string): { shards: ColdShardInfo[]; ids: string[]; coldHash: string; coldCount: number; bytes: number } {
+ return withFileSetBarrier(memDir,()=>{
   const index = loadColdIndex(memDir);
   const shards: ColdShardInfo[] = [];
   const ids: string[] = [];
@@ -560,6 +567,7 @@ export function coldSnapshot(memDir: string): { shards: ColdShardInfo[]; ids: st
   const sorted = ids.sort();
   const coldHash = createHash('sha256').update(sorted.join('\n')).digest('hex');
   return { shards, ids: sorted, coldHash, coldCount: ids.length, bytes };
+ });
 }
 
 /** 写基线清单（迁移脚本收尾时调用；体检工具读它判漂移）。 */
@@ -628,7 +636,7 @@ export type ColdContainsResult = {
   builtAt: string;
 };
 
-type ColdIdCache = { at: number; ids: Set<string>; fps: Set<string>; count: number; builtAt: string };
+type ColdIdCache = { at: number; ids: Set<string>; fps: Set<string>; count: number; builtAt: string; revision:string };
 const coldIdCache = new Map<string, ColdIdCache>();
 const DEFAULT_COLD_TTL_MS = 5 * 60 * 1000;
 
@@ -647,15 +655,17 @@ export function invalidateColdCache(memDir?: string): void {
 
 /** 扫冷库建 id/指纹集合（内部用；同一目录 5 分钟内复用）。 */
 function coldIdSet(memDir: string, now: number, ttlMs: number): ColdIdCache {
+ return withFileSetBarrier(memDir,()=>{
   const key = cacheKeyOf(memDir);
+  const index=loadColdIndex(memDir);
+  const revision=createHash('sha256').update(JSON.stringify(index.map(item=>[item.file,createHash('sha256').update(readFileSync(join(memDir,item.file))).digest('hex')]))).digest('hex');
   const hit = coldIdCache.get(key);
-  if (hit && ttlMs > 0 && now - hit.at < ttlMs) return hit;
+  if (hit && hit.revision===revision && ttlMs > 0 && now - hit.at < ttlMs) return hit;
 
   const ids = new Set<string>();
   const fps = new Set<string>();
   let count = 0;
-  try {
-    for (const item of loadColdIndex(memDir)) {
+    for (const item of index) {
       for (const e of readColdFile(join(memDir, item.file))) {
         const id = String(e.id ?? '');
         if (!id) continue;
@@ -670,12 +680,10 @@ function coldIdSet(memDir: string, now: number, ttlMs: number): ColdIdCache {
         }
       }
     }
-  } catch {
-    /* 冷库读不了 → 当成空冷库（不抛错） */
-  }
-  const snap: ColdIdCache = { at: now, ids, fps, count, builtAt: new Date(now).toISOString() };
+  const snap: ColdIdCache = { at: now, ids, fps, count, builtAt: new Date(now).toISOString(),revision };
   if (ttlMs > 0) coldIdCache.set(key, snap);
   return snap;
+ });
 }
 
 /**

@@ -9,7 +9,9 @@
  *   自审（≤3 条/夜删除）→ 改成降级：level→normal、weight×0.5、hidden=true
  *   情绪回归：valence 每晚 ×0.98
  *   晋升：hits ≥4 → important；≥12 → core，weight×1.2（最多叠 3 次）
- *   容量下沉：热库 >5000 节点 → 按 weight 排序，尾部 hot=false
+ *   容量下沉（P0-A/P0-B，2026-11-10）：每 scope 保底 40 条 + 最近 30 天窗优先 +
+ *     (hits, weight, t) 填到 hotNodes（默认 1800，池压 1.5–2k）；双向写 hot ——
+ *     进池 `undefined`、出池 `false`
  *
  * 纯 ESM TypeScript、零依赖。
  */
@@ -18,6 +20,8 @@ import type { Entry } from './store.ts';
 import { shouldMerge } from './gua.ts';
 import type { Edge } from './graph.ts';
 import { applyImportance } from './imp.ts';
+import { scopeKeyOf } from './privacy.ts';
+import type { ChatAlias } from './chatalias.ts';
 
 export type ConsolidateStats = {
   merged: number;
@@ -35,10 +39,21 @@ export type ConsolidateStats = {
   impScored?: number;
   /** ④自审降权（weight×0.5 + hidden，**不改 level**）——以前误记进 demoted，导致日志看起来像掉档 */
   selfReviewed?: number;
+  /** P0-A：本轮结束时仍在热库（hot !== false）的条数 */
+  hotKept?: number;
+  /** P0-B：按「每 scope 保底」进池的条数 */
+  hotFloor?: number;
+  /** P0-B：按「新近 + (hits,weight,t)」补位进池的条数 */
+  hotFill?: number;
 };
 
 const DAY = 24 * 60 * 60 * 1000;
-const HOT_NODES = 5000;
+/** 热库节点上限（P0-B：池压 1.5–2k）。 */
+const HOT_NODES = 1800;
+/** P0-B：每个 scope 至少保底进池的条数（同会话闸下，会话在池里没条目 = 永远召回不到）。 */
+const POOL_FLOOR_PER_SCOPE = 40;
+/** P0-B：最近 N 天内写入的条目视为「新近」，填池时优先。 */
+const RECENT_WINDOW_DAYS = 30;
 
 /**
  * 跑一轮巩固。会就地修改传入的 entries（调用方随后 saveEntries）。
@@ -54,6 +69,12 @@ export function consolidate(
     l2Support?: Map<string, number>;
     /** W4：true = 只算 imp 不改 level（观察期；下一夜起才真升档） */
     impShadow?: boolean;
+    /** P0-B：每 scope 保底进池条数（默认 40） */
+    poolFloorPerScope?: number;
+    /** P0-B：最近 N 天视为「新近」优先填池（默认 30） */
+    recentDays?: number;
+    /** P0-B：会话别名表（与召回同一口径 scopeKeyOf；不传则只按 chat 字面归一） */
+    aliases?: ChatAlias;
   },
 ): { edges: Edge[]; stats: ConsolidateStats } {
   const t0 = Date.now();
@@ -145,15 +166,64 @@ export function consolidate(
     stats.selfReviewed = (stats.selfReviewed || 0) + 1;
   }
 
-  // ⑤ 容量下沉：热库超限 → 尾部 hot=false（不删、可查历史）
-  if (valid.length > hot) {
-    const sorted = [...valid].sort((a, b) => (b.weight || 0) - (a.weight || 0));
-    for (const e of sorted.slice(hot)) {
-      (e as Entry & { hot?: boolean }).hot = false;
-      stats.sunk++;
-    }
+  // ⑤ 容量下沉（P0-A/P0-B）：池子按「每 scope 保底 40 条 → 最近 30 天窗优先 → (hits,weight,t)」
+  //    填到 hotNodes；**双向写** —— 进池 hot=undefined（清掉历史 true），出池 hot=false。
+  //    旧实现只写 false 不写 undefined，且按 weight 排序（全库 9,810 条 weight=1.0）⇒
+  //    池子退化成一条连续中段，最新的 11-04~11-09 只有 6 条能召回。
+  const live = valid.filter((e) => !e.invalid);
+  const floorPerScope = Math.max(1, Math.floor(opts?.poolFloorPerScope ?? POOL_FLOOR_PER_SCOPE));
+  const recentDays = Math.max(1, opts?.recentDays ?? RECENT_WINDOW_DAYS);
+  const aliases = opts?.aliases;
+
+  if (live.length <= hot) {
+    for (const e of live) (e as Entry & { hot?: boolean }).hot = true;
+    stats.hotKept = live.length;
   } else {
-    for (const e of valid) (e as Entry & { hot?: boolean }).hot = true;
+    const scopeOf = (e: Entry) => scopeKeyOf(e.src?.chat || '', aliases);
+    // 保底排序：最近被主动命中优先，没有命中记录才看写入时间
+    const recencyOf = (e: Entry) =>
+      (e.lastHitAt ? Date.parse(e.lastHitAt) || 0 : 0) || (Date.parse(e.t) || 0);
+    const groups = new Map<string, Entry[]>();
+    for (const e of live) {
+      const k = scopeOf(e);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k)!.push(e);
+    }
+    // 保底集：每个 scope 取最近 floorPerScope 条 —— 同会话闸下这是「这个场子还能不能想起话」的底线
+    const keep = new Map<string, 'floor' | 'fill'>();
+    for (const arr of groups.values()) {
+      arr.sort((a, b) => recencyOf(b) - recencyOf(a));
+      for (const e of arr.slice(0, floorPerScope)) keep.set(String(e.id), 'floor');
+    }
+    // 补位：先最近 30 天窗内的，再按 (hits, weight, t)
+    const recentCut = at - recentDays * DAY;
+    const isRecent = (e: Entry) => (Date.parse(e.t) || 0) >= recentCut;
+    const rest = live
+      .filter((e) => !keep.has(String(e.id)))
+      .sort(
+        (a, b) =>
+          Number(isRecent(b)) - Number(isRecent(a)) ||
+          (b.hits || 0) - (a.hits || 0) ||
+          (b.weight || 0) - (a.weight || 0) ||
+          (Date.parse(b.t) || 0) - (Date.parse(a.t) || 0),
+      );
+    const slots = Math.max(0, hot - keep.size);
+    for (const e of rest.slice(0, slots)) keep.set(String(e.id), 'fill');
+
+    let floorKept = 0;
+    for (const kind of keep.values()) if (kind === 'floor') floorKept++;
+    stats.hotFloor = floorKept;
+    stats.hotFill = keep.size - floorKept;
+    for (const e of live) {
+      const wantHot = keep.has(String(e.id));
+      const cur = (e as Entry & { hot?: boolean }).hot;
+      // 双向：进池一定归一成 undefined；出池一定是 false（不能只写一边）
+      if (wantHot ? cur !== undefined : cur !== false) {
+        (e as Entry & { hot?: boolean }).hot = wantHot ? undefined : false;
+        if (!wantHot) stats.sunk++;
+      }
+    }
+    stats.hotKept = keep.size;
   }
 
   stats.tookMs = Date.now() - t0;

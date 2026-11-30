@@ -14,8 +14,13 @@
  * 设计取自 `study-memory.md` 的判据草稿；六条豁免都是防"把老掉牙的琐事拽回来"。
  * 零依赖（只读 fs + splitdb/chatalias）。
  */
-import { chatKey, type ChatAlias } from './chatalias.ts';
+import { join } from 'node:path';
+import type { ChatAlias } from './chatalias.ts';
+import { withFileSetBarrier } from './file-set.ts';
+import { crossAllowed } from './gate.ts';
+import { scopeKeyOf } from './privacy.ts';
 import { loadCold } from './splitdb.ts';
+import { loadEntries, uniqueRecallEntries } from './store.ts';
 import type { Entry } from './store.ts';
 
 const DAY = 86_400_000;
@@ -38,6 +43,12 @@ const EXEMPT_NOW = /(刚才|刚刚|现在|这会儿|马上|立刻|今天|今儿)
 const QUOTE_SEG = /「引用[^」]*」|\[引用[^\]]*\]/g;
 /** 豁免 3：@ 别人的话（不是在问她） */
 const AT_OTHER = /^\s*@\d{5,}/;
+/** 2026-11-30（P1 提速）：过滤混入钩子目录的高频虚词/疑问词，避免闲聊误触发翻冷库拖爆 1600ms 预算 */
+const ANCHOR_STOPWORDS = new Set([
+  '是什么', '为什么', '怎么样', '怎么办', '怎么回事', '可以吗', '有没有', '是不是', '对不对', '好不好',
+  '什么', '怎么', '如何', '一下', '这个', '那个', '这些', '那些', '这样', '那样', '没有', '可以',
+  '不能', '不要', '应该', '觉得', '知道', '看看', '帮我', '请问', '意思', '问题', '情况', '地方',
+]);
 
 export type NeedColdOpts = {
   now?: number;
@@ -75,7 +86,10 @@ export function needsColdLookup(text: string, hotHits: ReadonlyArray<{ score?: n
   // ① ② ④
   const timeHit = TRIG_TIME.exec(t);
   const memHit = TRIG_MEMORY.exec(t);
-  const anchorHits = (opts.anchors ?? []).filter((a) => String(a).trim().length >= 2 && t.includes(String(a).trim())).slice(0, 3);
+  const anchorHits = (opts.anchors ?? [])
+    .map((a) => String(a).trim())
+    .filter((a) => a.length >= 2 && !ANCHOR_STOPWORDS.has(a) && t.includes(a))
+    .slice(0, 3);
   if (dateHit) triggers.push(`时间锚 ${dateHit[1]}月${dateHit[2]}日`);
   if (relHit) triggers.push(`相对日 ${relHit[1]}`);
   if (timeHit) triggers.push(`时间回指 ${timeHit[1]}`);
@@ -158,6 +172,7 @@ export type ColdRecallArgs = {
   memDir: string;
   /** 当前场子（用来判"同场子给正文 / 跨场子只给索引"） */
   chat?: string;
+  ownerQq?: string;
   alias?: ChatAlias;
   anchors?: readonly string[];
   now?: number;
@@ -184,21 +199,28 @@ export function coldRecall(args: ColdRecallArgs): ColdRecallResult {
 
   const anchors = (args.anchors ?? []).filter((a) => String(a).trim().length >= 2 && String(args.text).includes(String(a).trim()));
   const months = coldMonths(args.text, now);
-  const wantChat = args.chat ? chatKey(args.chat, args.alias) : '';
+  const wantChat = scopeKeyOf(args.chat ?? '', args.alias);
 
   // 同场子先捞（给正文）
   let same: Entry[] = [];
   let cross: Entry[] = [];
   let shardsRead = 0;
   try {
-    same = args.chat ? loadCold(args.memDir, { chat: args.chat, months, alias: args.alias, anchors: anchors.length ? anchors : undefined }) : [];
-    if (same.length) shardsRead += 1;
-    // 跨场子按锚点捞（只给索引）—— 没有锚点就不跨场子翻（避免噪声）
-    if (anchors.length) {
-      const all = loadCold(args.memDir, { allChats: true, months, alias: args.alias, anchors });
-      cross = all.filter((e) => chatKey(String(e.src?.chat || ''), args.alias) !== wantChat);
-      if (cross.length) shardsRead += 1;
-    }
+    withFileSetBarrier(args.memDir, () => {
+      const currentIds = new Set(loadEntries(join(args.memDir, 'entries.jsonl')).map(entry => entry.id));
+      const rows = anchors.length
+        ? loadCold(args.memDir, { allChats: true, months })
+        : wantChat ? loadCold(args.memDir, { chat: args.chat, months, alias: args.alias }) : [];
+      for (const entry of uniqueRecallEntries(rows)) {
+        if (currentIds.has(entry.id) || (anchors.length && !anchors.some(anchor => entry.text.includes(anchor)))) continue;
+        const sourceChat = String(entry.src?.chat ?? '');
+        const sourceKey = scopeKeyOf(sourceChat, args.alias);
+        if (sourceKey && sourceKey === wantChat) same.push(entry);
+        else if (sourceKey && anchors.length
+          && (args.ownerQq === undefined || crossAllowed(sourceChat, args.chat ?? '', args.ownerQq, args.alias))) cross.push(entry);
+      }
+    });
+    shardsRead = Number(same.length > 0) + Number(cross.length > 0);
   } catch {
     return { need: true, reason: `${gate.reason}（读冷库失败，安静返回空）`, shardsRead: 0, items: [] };
   }

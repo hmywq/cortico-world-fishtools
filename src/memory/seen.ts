@@ -14,10 +14,14 @@
  * 分寸（桌宠定）：不全量录音。逛完一段她自己写一笔，没意思就不写。
  * 纯本地零模型、前缀不增加、全按需查。
  */
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import {readEntriesSnapshot,transactEntries} from './txn.ts';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Entry } from './store.ts';
+// 2026-11-10（89dd 评估 §7.3 ①）：回执出口也要过脱敏 —— 见闻里的 ref 是网页 URL、
+// 本地图片路径，what/mine 可能带 org_ 账号串、127.0.0.1:端口、E:\ 本机路径。
+import { scrubText } from './sanitize.ts';
 
 export type SeenRow = {
   ts: string;
@@ -49,7 +53,7 @@ export function appendSeen(memDir: string, row: SeenRow): { ok: boolean; error?:
       mine: String(row.mine ?? '').trim(),
       ...(row.pointer ? { pointer: String(row.pointer).trim() } : {}),
     });
-    appendFileSync(seenFile(memDir), line + '\n', 'utf8');
+    transactEntries(seenFile(memDir),snapshot=>({raw:Buffer.concat([snapshot.rawBytes,snapshot.bytes&&snapshot.rawBytes.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),Buffer.from(line+'\n')])}));
     return { ok: true };
   } catch (e) {
     return { ok: false, error: `写入失败：${e instanceof Error ? e.message : String(e)}` };
@@ -58,22 +62,7 @@ export function appendSeen(memDir: string, row: SeenRow): { ok: boolean; error?:
 
 /** 读全部（坏行跳过）。 */
 export function loadSeen(memDir: string): SeenRow[] {
-  try {
-    if (!existsSync(seenFile(memDir))) return [];
-    return readFileSync(seenFile(memDir), 'utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim())
-      .map((l) => {
-        try {
-          return JSON.parse(l) as SeenRow;
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is SeenRow => !!x && typeof x.what === 'string');
-  } catch {
-    return [];
-  }
+  return readEntriesSnapshot(seenFile(memDir)).entries.filter(x=>typeof x.what==='string') as SeenRow[];
 }
 
 /** 按 source / 某一天 列出（倒序，最新在前）。 */
@@ -100,17 +89,52 @@ function localDay(d = new Date()): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** 渲染（工具回执）。 */
-export function renderSeen(rows: SeenRow[], head: string): string {
+/**
+ * 渲染（工具回执）。
+ *
+ * 2026-11-10（89dd 评估 §7.3 ①）加「会话闸 + 脱敏」。背景：这是 fish_shihai(action="seen")
+ * 的原样输出口 —— what 不裁、mine 是她的原话、ref 是完整 URL/本地路径，而它**不判会话**：
+ * 在群、在别人的私聊里，她自己一调就能把浏览痕迹原文贴出来（评估里的 R2）。
+ *
+ * 闸口径跟 world.ts 的 isOwnerSideChat 同一口径（桌宠 / 主人私聊）：
+ *   · ownerSide !== true（也包括调用点忘了传）→ **只给条数和来源分布**，what / 反应 / 出处一个字都不出
+ *     （fail-closed：拿不准就当不是主人这一侧）；
+ *   · ownerSide === true → 正常渲染，但 what / mine / ref 一律先过 scrubText
+ *     （org_ 账号串 / IP:port / 本机绝对路径 / 卡号）。
+ * 喂给模型的注入块不走这条（那是 recall 自己做了脱敏），这里只负责工具回执。
+ */
+export function renderSeen(
+  rows: SeenRow[],
+  head: string,
+  opts: { ownerSide?: boolean } = {},
+): string {
   if (!rows.length) return `${head}：没有记录。`;
   const NL = String.fromCharCode(10);
+  const ownerSide = opts.ownerSide === true;
+  if (!ownerSide) {
+    const bySource = new Map<string, number>();
+    for (const r of rows) {
+      const s = String(r.source ?? '').trim() || 'unknown';
+      bySource.set(s, (bySource.get(s) ?? 0) + 1);
+    }
+    const dist = [...bySource.entries()].map(([s, n]) => `${s} ${n}`).join(' / ');
+    return [
+      `${head}（${rows.length} 条，倒序）：`,
+      '  这一侧不是主人（桌宠 / 主人私聊）—— 正文、反应、出处都不展开，只报条数和来源。',
+      `  按来源：${dist}`,
+      '  要细节，让主人在桌宠或私聊里问。',
+    ].join(NL);
+  }
   const lines = [`${head}（${rows.length} 条，倒序）：`];
   for (const r of rows.slice(0, 30)) {
-    const day = String(r.ts ?? '').slice(5, 16);
-    const mine = r.mine ? `｜我的反应：${r.mine}` : '';
-    const ptr = r.pointer ? `（${r.pointer}）` : '';
-    lines.push(`  ${day} [${r.source}] ${r.what}${mine}${ptr}`);
-    if (r.ref) lines.push(`      出处｜${r.ref}`);
+    const day = scrubText(String(r.ts ?? '').slice(5, 16));
+    const what = scrubText(String(r.what ?? ''));
+    const mineRaw = String(r.mine ?? '').trim();
+    const mine = mineRaw ? `｜我的反应：${scrubText(mineRaw)}` : '';
+    const ptr = r.pointer ? `（${scrubText(String(r.pointer))}）` : '';
+    lines.push(`  ${day} [${r.source}] ${what}${mine}${ptr}`);
+    const ref = String(r.ref ?? '').trim();
+    if (ref) lines.push(`      出处｜${scrubText(ref)}`);
   }
   if (rows.length > 30) lines.push(`  …还有 ${rows.length - 30} 条`);
   return lines.join(NL);
@@ -135,10 +159,11 @@ export function appendSeenAuto(
     return { ok: false, added: false, error: `source 必须是 ${SOURCES.join('/')} 之一` };
   }
   if (!what) return { ok: false, added: false, error: 'what 不能为空' };
-  const dup = loadSeen(memDir).some((r) => r.source === row.source && String(r.ref ?? '') === ref);
-  if (dup) return { ok: true, added: false };
-  const r = appendSeen(memDir, { ts: new Date().toISOString(), source: row.source, ref, what, mine: '' });
-  return { ...r, added: r.ok };
+  const captured={ts:new Date().toISOString(),source:String(row.source),ref,what,mine:''};
+  try{return transactEntries(seenFile(memDir),snapshot=>{
+    if(snapshot.entries.some(r=>r.source===captured.source&&String(r.ref??'')===ref))return{raw:snapshot.rawBytes,value:{ok:true,added:false}};
+    return{raw:Buffer.concat([snapshot.rawBytes,snapshot.bytes&&snapshot.rawBytes.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),Buffer.from(JSON.stringify(captured)+'\n')]),value:{ok:true,added:true}};
+  }).value as {ok:boolean;added:boolean};}catch(e){return{ok:false,added:false,error:`写入失败：${e instanceof Error?e.message:String(e)}`};}
 }
 
 /**
@@ -204,12 +229,12 @@ export function entriesFromSeen(
   const fromRow = Math.max(0, Number(opts.fromRow ?? 0) || 0);
   const file = seenFile(memDir);
   const empty = { entries: [] as Entry[], maxLine: fromRow, scanned: 0 };
-  if (!existsSync(file)) return empty;
   let lines: string[] = [];
   try {
     lines = readFileSync(file, 'utf8').split(/\r?\n/);
-  } catch {
-    return empty;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return empty;
+    throw error;
   }
   const batch = String(opts.batch ?? '').trim() || 'seen-ingest';
   // id → 条目：同 id 的后一行**覆盖**前一行（取最后写的那版：她后来补了 mine / 挂了指针，以新为准）。

@@ -1,5 +1,27 @@
 # 更新记录
 
+## 0.4.0 — 2026-11-30
+
+这是一次面向**数据可靠性、召回精度、运行稳健性与可视化配置**的全面升级，整体 Token 与后台 API 消耗与 `0.3.1` 持平（部分后台并发更克制）：
+
+**防丢失与事务存储**
+- 新增写入事务与端口（`txn.ts`、`write-port.ts`）、账本（`ledger.ts`）以及完整的备份与恢复包体系（`backup.ts`、`restore.ts`、`recovery-package.ts`、`mirror.ts`、`file-set.ts`）。
+- 退出/重启前强制冲刷待写归档队列，不再因重启丢失最后 2 分钟对话。
+- 新增冷归档管理模块（`cold-archive.ts`）与 L2A/L2B 维护及回执校验（`l2a-maintenance.ts`、`l2b-maintenance.ts`）。
+
+**召回精度与延迟优化**
+- 新增冷召回高频停用词过滤（`coldrecall.ts`），拦截常见口语泛词误触发冷库 gzip 解压，显著降低无效磁盘 I/O 与回想超时。
+- 新增 `props.scopeStrict` 假场子严格过滤与 `privacy` 单一真源开关，防止日结/模板脏数据挤占有效召回预算。
+- 新增默认关闭的只读影子召回框架（`shadow.ts`，默认 `enabled: false`，0 额外消耗）。
+
+**后台审查与生命周期稳健性**
+- 新增入库审查失败暂存队列与隔离区（`judgequeue.ts`、`judge-reject.ts`），默认审查并发由 `3` 降为 `1`（批大小保持 `20`），避免瞬时限流。
+- 统一收口 `world.ts` 内部定时器至 `ownedInterval` / `ownedTimeout` 并引入 `timerEpoch`，退出时一键清零无泄漏。
+
+**面板与配置体验**
+- 补齐守夜（`watch`）与身份（`identity`）面板配置项，新增独立可视化设置面板（`dist/fishbrain-settings.js` / `.css`）与状态面板。
+- 3D 星图新增后台标签页自动暂停刷新（`!document.hidden`），更省本机 CPU/GPU。
+
 ## 0.3.1 — 2026-11-04
 
 修两处「新装用户」必踩的坑（有人在 0.3.0 上装完发现记不进东西）：

@@ -1,11 +1,10 @@
 /**
- * 表情包挑选：读 qqbot 扩展自己维护的 `sticker-index.json`，按情绪/用法/标签打一分，
- * 挑一张最合适的，把**文件名**交回给模型 —— 发送仍然走 qq_send 的 `[表情包:文件名]`，
- * 这样不用重复实现发送、也不会和 qqbot 的图片库打架。
+ * 表情包候选：读 qqbot 扩展维护的 sticker-index.json，按情绪/场景列出真实候选。
+ * 由模型明确选择文件后，再通过 qq_send 的 [表情包:文件名] 通道发送。
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /**
  * 表情包使用计数（2026-10-31 主人「鱼脑记这种账」）：
@@ -13,9 +12,9 @@ import { join } from 'node:path';
  * 不进记忆库、不进 humanlike —— humanlike 卸掉以后这行还在。
  *
  * 语义（桌宠定的，别做成 KPI）：
- *   · pick 只是候选，**不算发**；qq_send 正文带 [表情包:…] 真发出去才算 sent+1。
+ *   · select 成功只记录文件与 purpose，**不算发**；qq_send 真发出 [表情包:…] 才算 sent+1。
  *   · 按 purpose（吐槽/逮梗/道晚安/被夸）分组计数，比笼统总数更能戳到她。
- *   · 只提示两种情形：「今天 0 张」和「这张跟上一张重复」，发多了不批评。
+ *   · 只展示发送计数和重复信息，不以数量催促发送。
  */
 export interface StickerCounts {
   date: string;
@@ -23,7 +22,7 @@ export interface StickerCounts {
   lastAt: string | null;
   lastFile: string | null;
   byPurpose: Record<string, number>;
-  /** 最近 5 张（file + 当时的 purpose），和 pick 避重共用同一份数据 */
+  /** 最近 5 张（file + 当时的 purpose），供候选排序与发送归账共用 */
   recent: Array<{ file: string; purpose: string; at: string }>;
 }
 
@@ -66,13 +65,13 @@ function rollIfNeeded(c: StickerCounts): void {
   }
 }
 
-/** pick 成功时记一笔「候选 + purpose」，供真发送时按场景归账。 */
+/** select 成功时记录「文件 + purpose」，供实际发送时按场景归账；这不代表已发送。 */
 export function recordStickerPick(c: StickerCounts, file: string, purpose: string): void {
   rollIfNeeded(c);
   c.recent = [{ file, purpose: purpose || '', at: new Date().toISOString() }, ...c.recent.filter((r) => r.file !== file)].slice(0, 5);
 }
 
-/** qq_send 真发出 [表情包:…] 时 +1。purpose 从 recent 里匹配（pick 时记过），匹配不到记「未标场景」。 */
+/** qq_send 真发出 [表情包:…] 时 +1。purpose 从 recent 里匹配（select 时记过），匹配不到记「未标场景」。 */
 export function recordStickerSent(c: StickerCounts, file: string): void {
   rollIfNeeded(c);
   c.sent += 1;
@@ -86,13 +85,32 @@ export function recordStickerSent(c: StickerCounts, file: string): void {
 
 export async function saveStickerCounts(file: string, c: StickerCounts): Promise<void> {
   try {
+    // 2026-11-05：父目录 data/fish 不存在时 writeFile 直接 ENOENT，被 catch 吞掉 —— 记账从上线起就没落过盘
+    await mkdir(dirname(file), { recursive: true });
     await writeFile(file, JSON.stringify(c, null, 1), 'utf8');
   } catch {
     /* 计数写失败不影响发图 */
   }
 }
 
-/** 计数行（不带轻推）：今天几张 / 上一张多久前 / 各场景各几张。给 pick/stats 回执用。 */
+/**
+ * 真发出去之后把这张的 `uses` +1（2026-11-11）。
+ * 使用计数只在真实发送后更新；候选展示不会把图片记成已用。写回由调用方 save 索引。
+ */
+export function bumpStickerUses(entries: StickerEntry[], file: string): StickerEntry | null {
+  const key = String(file || '').trim().replace(/^\[表情包:/i, '').replace(/\]$/, '').trim().toLowerCase();
+  if (!key) return null;
+  const bare = (s: string) => s.replace(/\.[^.]+$/, '');
+  const m =
+    entries.find((x) => String(x.file || '').toLowerCase() === key) ??
+    entries.find((x) => bare(String(x.file || '').toLowerCase()) === bare(key));
+  if (!m) return null;
+  m.uses = Number(m.uses ?? 0) + 1;
+  m.lastUsedAt = Date.now();
+  return m;
+}
+
+/** 计数行（不带轻推）：今天几张 / 上一张多久前 / 各场景各几张。给 select/stats 回执用。 */
 export function stickerCountsLine(c: StickerCounts): string {
   rollIfNeeded(c);
   const now = Date.now();
@@ -107,10 +125,9 @@ export function stickerCountsLine(c: StickerCounts): string {
   return line;
 }
 
-/** 前缀那一行 = 计数行 + 只在「今天 0 张」时轻推一句。别做成 KPI，发多了不批评。 */
+/** 前缀只展示发送计数，不按发送数量催促。 */
 export function stickerSenseLine(c: StickerCounts): string {
-  const line = `表情包·${stickerCountsLine(c)}`;
-  return c.sent === 0 ? `${line}｜今天还没发，逮着梗就配一张` : line;
+  return '表情包·' + stickerCountsLine(c);
 }
 
 export interface StickerEntry {
@@ -125,14 +142,13 @@ export interface StickerEntry {
   lastUsedAt?: number;
 }
 
-export interface PickResult {
+export interface StickerCandidatesResult {
   ok: boolean;
   message: string;
-  file?: string;
-  why?: string;
+  candidates: StickerEntry[];
 }
 
-/** 情绪词 → 索引里可能出现的字样（emotion / tag / label 任一命中即加分）。 */
+/** 情绪词 → 索引里可能出现的字样（emotion / tag / label 任一命中即纳入候选）。 */
 const MOOD_WORDS: Record<string, string[]> = {
   笑: ['笑', '哈哈', '开心', '乐', 'laugh', 'happy'],
   无语: ['无语', '尴尬', '无奈', '沉默', '...', 'speechless'],
@@ -154,80 +170,68 @@ function haystack(e: StickerEntry): string {
   return [e.label, e.summary, e.emotion, e.tag, e.usage].filter(Boolean).join(' ').toLowerCase();
 }
 
-/** 挑一张：情绪命中优先，其次用得少的（更耐看），最后随机兜底。 */
 /**
- * 挑一张：情绪命中优先，其次用得少的（更耐看），最后随机兜底。
- *
- * ⚠️ 2026-10-29 修（主人实测报「图片都发错了」）：
- *   原逻辑：mood 词命中 +3，没命中就只剩「用得少」加分 + 随机数 0.9 ——
- *   **于是 mood 完全对不上时，等于随机抽一张**，而且还回「挑中了 xxx」让她以为挑对了。
- *   实测：她要「抱抱」，库里 36 张**没有一张**是抱抱，结果随机抽了张 PNG 发过去。
- *
- * 本次又修一处（写测试时才发现的真 bug）：
- *   mood 传进来可能是**多词串**（她实际传过「安慰 抱抱」「抱抱 安慰」），
- *   原来拿**整串**去 `haystack.includes(整串)` → 当然对不上。
- *   现在把 mood 拆成词（空格/顿号/逗号分隔），任一命中就算对得上。
- *
- * 纪律：**对不上就不发** —— 宁可这次不配图，也不能发错图。
+ * 列出与情绪/场景相符的真实候选，不挑具体文件，也不生成发送标记。
+ * 最近用过的图片与 uses 仅影响展示顺序；同一输入始终得到同一顺序。
  */
-export function pickSticker(entries: StickerEntry[], mood: string, usedRecently: Set<string>): PickResult {
-  if (!entries.length) return { ok: false, message: '表情库现在是空的（还没收到过表情包），先别发图' };
+export function listStickerCandidates(
+  entries: StickerEntry[],
+  mood: string,
+  usedRecently: Set<string>,
+): StickerCandidatesResult {
+  if (!entries.length) return { ok: false, candidates: [], message: '表情库现在是空的（还没收到过表情包）。' };
 
   const rawMood = String(mood || '').trim();
-  if (!rawMood) {
-    return { ok: false, message: 'mood 是空的 —— 想配图就把当时的心情写清楚（比如「开心」「无语」「委屈」），别留空瞎挑。' };
+  if (!rawMood) return { ok: false, candidates: [], message: '请给出情绪或场景关键词；不确定时可写「随便」查看通用候选。' };
+
+  const GENERIC = /^(随便|随意|通用|无所谓|不挑|配一张|随便配|都行)$/;
+  let candidates: StickerEntry[];
+  if (GENERIC.test(rawMood)) {
+    const generic = entries.filter((e) => !e.emotion || e.emotion === '未知' || /通用/.test(String(e.tag ?? '')));
+    candidates = generic.length ? generic : entries;
+  } else {
+    const tokens = new Set<string>();
+    for (const w of MOOD_WORDS[rawMood] ?? []) tokens.add(String(w).toLowerCase());
+    for (const part of rawMood.split(/[\s、,，/|]+/)) {
+      const p = part.trim();
+      if (!p) continue;
+      for (const w of MOOD_WORDS[p] ?? [p]) tokens.add(String(w).toLowerCase());
+    }
+    const words = [...tokens].filter(Boolean);
+    if (!words.length) return { ok: false, candidates: [], message: 'mood 认不出；请写情绪或场景词，比如「开心」「无语」「委屈」。' };
+
+    candidates = entries.filter((e) => {
+      const hay = haystack(e);
+      return words.some((w) => w && hay.includes(w));
+    });
+    if (!candidates.length) {
+      const pool = [...new Set(entries.map((e) => String(e.emotion || e.tag || '未标注')).filter(Boolean))].slice(0, 10);
+      return {
+        ok: false,
+        candidates: [],
+        message: '表情库里没有能表达「' + rawMood + '」的图。\n库里现有的情绪是：' + pool.join('、') + '。可换个词搜索，或这次不配图。',
+      };
+    }
   }
 
-  // ① mood 拆词：先查同义词表，再补上原始拆词（多词串要拆开）
-  const tokens = new Set<string>();
-  for (const w of MOOD_WORDS[rawMood] ?? []) tokens.add(String(w).toLowerCase());
-  for (const part of rawMood.split(/[\s、,，/|]+/)) {
-    const p = part.trim();
-    if (!p) continue;
-    // 每个词再展开一次同义词（比如「安慰」可能映射到多个说法）
-    for (const w of MOOD_WORDS[p] ?? [p]) tokens.add(String(w).toLowerCase());
-  }
-  const words = [...tokens].filter(Boolean);
-  if (!words.length) {
-    return { ok: false, message: 'mood 认不出 — 写个情绪词，比如「开心」「无语」「委屈」。' };
-  }
-
-  // ② 先只留真正对得上的（这一步不掺随机数）
-  const matched = entries.filter((e) => {
-    const hay = haystack(e);
-    return words.some((w) => w && hay.includes(w));
+  candidates = [...candidates].sort((a, b) => {
+    const recentOrder = Number(usedRecently.has(a.file)) - Number(usedRecently.has(b.file));
+    if (recentOrder) return recentOrder;
+    const useOrder = Number(a.uses ?? 0) - Number(b.uses ?? 0);
+    return useOrder || a.file.localeCompare(b.file);
   });
-
-  if (!matched.length) {
-    // 一个都对不上：明确报"没有"，并给出库里**实际有什么**，让她自己换词或改发文字。
-    const pool = [...new Set(entries.map((e) => String(e.emotion || e.tag || '未标注')).filter(Boolean))].slice(0, 10);
-    return {
-      ok: false,
-      message:
-        `表情库里没有能表达「${rawMood}」的图（我按「${words.slice(0, 4).join('/')}」找过，一张都没对上）。` +
-        `\n库里现有的情绪是：${pool.join('、')}。` +
-        `\n怎么办：① 换成上面某个词再调一次；② 或者这次就用文字表达，别发图 —— **发错图比不发图更糟**。`,
-    };
-  }
-
-  // ③ 在真正对得上的里面挑（错开最近用过的、偏好用得少的、随机打散同分）
-  const scored = matched.map((e) => {
-    let score = 3; // 已经确认命中情绪
-    if (usedRecently.has(e.file)) score -= 5;
-    score -= Math.min(3, Number((e as { uses?: number }).uses ?? 0));
-    score += Math.random() * 0.9;
-    return { e, score };
-  });
-  scored.sort((a, b) => b.score - a.score);
-  const top = scored[0];
-  const why = `情绪对上了「${rawMood}」（库里有 ${matched.length} 张可选）`;
+  const shown = candidates.slice(0, 12);
+  const details = shown.map((e) => {
+    const tags = [e.label, e.emotion, e.tag, e.usage].filter(Boolean).join('｜');
+    return '- ' + e.file + (tags ? '：' + tags : '');
+  }).join('\n');
   return {
     ok: true,
-    file: top.e.file,
-    why,
-    message: `挑中 ${top.e.file}（${why}）；发的时候用 qq_send 正文里的 [表情包:${top.e.file}]`,
+    candidates: shown,
+    message: '找到 ' + shown.length + ' 个「' + rawMood + '」可用候选；请结合语境明确选一个文件名：\n' + details,
   };
 }
+
 
 /** 统计：给模型一个"库里有什么"的概览。query 可选，按情绪/标签/名/用处关键词筛。 */
 export function summarise(entries: StickerEntry[], query?: string): string {

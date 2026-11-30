@@ -232,7 +232,9 @@ export class NightWatch {
       score += 1;
       why.push(`关键词:${kw[0]}`);
     }
-    return { score: Math.min(5, score || 1), why: why.join('+') || '其他' };
+    // 2026-11-11 修：上限 5 配 wakeScore 6 → 单条事件永远叫不醒（私聊+对局=6 也被压成 5）。
+    // 抬到 10：单条高价值（私聊 4 / 私聊+对局 6 / @我+私聊 7）能直接过线，低价值仍是 1。
+    return { score: Math.min(10, score || 1), why: why.join('+') || '其他' };
   }
 
   private digest(cfg: WatchConfig): string {

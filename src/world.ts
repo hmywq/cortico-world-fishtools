@@ -1,8 +1,8 @@
 /**
- * 鱼脑（World）：表情包挑选。
+ * 鱼脑（World）：表情包候选查询与模型明确选图。
  *
  * 设计边界：
- *  · 只做 qqbot 那个 World 做不到/没做的事：**按情绪挑表情包**；
+ *  · 只做 qqbot 那个 World 做不到/没做的事：**按情绪列出表情包候选**；
  *  · 发送复用既有通道（表情包交回 qq_send 的 [表情包:…]）。
  *  · 设置全部走 webUi().config 的三组配置，改了即时生效（`ctx.cfg` 是活引用）。
  */
@@ -15,26 +15,40 @@ import type { Server } from 'node:http';
 import { startStarServer } from './server.ts';
 import type { Language } from 'cortico/core/language.ts';
 import type { EventEnvelope, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
-import { FISHTOOLS_ID, fishtoolsConfigGroups, type FishToolsConfigSection } from './config.ts';
+import { FISHTOOLS_ID, fishtoolsConfigGroups, nativeFishtoolsConfigGroups, readNativeFishtoolsSettings, type FishToolsConfigSection } from './config.ts';
+import { FISHBRAIN_CANDIDATE } from './candidate-status.ts';
 import { EventFoldGate, normalizeFoldConfig } from './fold.ts';
 import { NightWatch, normalizeWatchConfig } from './watch.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { setIdentity, currentIdentity, selfLabel, isSelfName as _idIsSelfName, isOwnerName as _idIsOwnerName } from './identity.ts';
-import { loadIndex, pickSticker, summarise, updateStickerMeta, stickerCountsFile, loadStickerCounts, recordStickerPick, recordStickerSent, saveStickerCounts, stickerSenseLine, stickerCountsLine } from './sticker.ts';
+import { loadIndex, listStickerCandidates, summarise, updateStickerMeta, bumpStickerUses, stickerCountsFile, loadStickerCounts, recordStickerPick, recordStickerSent, saveStickerCounts, stickerSenseLine, stickerCountsLine } from './sticker.ts';
 import { checkSpeech, renderVerdict } from './speech.ts';
-import { loadEntries, appendEntries, type Entry } from './memory/store.ts';
+import { loadEntries, appendEntries, entriesRevision, isRecallableEntry, uniqueRecallEntries, type Entry } from './memory/store.ts';
+import { appendWorldMemory, maintenanceOwnsArchive } from './memory/write-port.ts';
+import type { WorldMemoryWriteRequest } from './memory/write-port.ts';
+import { transactEntries } from './memory/txn.ts';
+import { withFileSetBarrier } from './memory/file-set.ts';
+import { memoryDataRevision } from './memory/dependencies.ts';
 import { lookupImageSeen, recordImageSeen } from './memory/phash.ts';
 // 2026-11-03（P2 两刀）：入库闸（本地规则）+ 模型闸（判据判定）。
 import { gateEntries, topReasons, type GateStats } from './memory/ingestgate.ts';
-import { judgeEntries, type JudgeResult } from './memory/ingestjudge.ts';
+import { judgeEntries, type JudgeResult, type JudgeDeferredBatch } from './memory/ingestjudge.ts';
+// 2026-11-06（P0）：模型闸失败不再整批放行 —— 判不了的批冻结、下一轮重判、到期隔离。
+import { appendDeferred, appendToQuarantine, loadDeferred, pendingJudgeFile, quarantineJudgeFile, queueStats, saveDeferred, type DeferredBatch } from './memory/judgequeue.ts';
+// 2026-11-06（P0）：台账按天/按大小轮转 + 孤儿 emotion 清理 + 废弃备份外迁。
+import { appendLedgerLine, runP0Maintenance } from './memory/ledger.ts';
+import { JUDGE_REJECT_POLICY_VERSION, appendJudgeRejectRows, loadJudgeRejects, shouldRejudge } from './memory/judge-reject.ts';
 import { loadHits, foldHits, recordHits, compactHits } from './memory/hits.ts';
 import { extractEntries } from './memory/extract.ts';
 import { guardScan } from './memory/shihaiguard.ts';
 import { checkHealth, renderHealth, type HealthInput } from './memory/health.ts';
 import { buildSearchIndex, search, type Hit, type SearchIndex } from './memory/search.ts';
 import { gateHits, scopeKeyOf, crossAllowed } from './memory/gate.ts';
+import { canSee, subjectOf } from './memory/privacy.ts';
 import { recallReranked, queryTerms } from './memory/rerank.ts';
-import { loadPropositionEntries } from './memory/props.ts';
+import { loadPropositionEntries, propositionScopeAudit } from './memory/props.ts';
+// P0-3（2026-11-10）：只读影子召回 —— 只投影 + 记台账，不注入、不写 entries
+import { appendShadowAudit, projectHits } from './memory/shadow.ts';
 import { loadIdentityBook, classify, learn, type IdentityBook } from './brain/identity.ts';
 import { syncOnce as syncMedia, loadMediaEntries } from './brain/media.ts';
 import {
@@ -46,10 +60,10 @@ import {
 import { readBehavior, readBehaviorAuto, renderBehavior, type BehaviorState } from './brain/behavior.ts';
 // 2026-10-30（P0-#5）：`formatRuleAlert` 不再从这里用 —— 铁律提醒改由 world.ts 现场拼一行索引
 import { loadRules, formatRulesDigest, matchRules, isRuleAlertText, clearRulesCache, type Rule } from './memory/rules.ts';
-import { mineRules, appendPending, loadPending, savePending, formatPendingDigest } from './memory/rulemine.ts';
+import { mineRules, appendPending, loadPending, savePending, adoptPending, formatPendingDigest } from './memory/rulemine.ts';
 import { loadChatAlias, saveChatAlias, type ChatAlias } from './memory/chatalias.ts';
 import { aliasLookup, aliasIds } from './memory/alias.ts';
-import { buildHandleTable } from './memory/handle.ts';
+import { buildHandleTable, handleOf } from './memory/handle.ts';
 import { seedDrafts, renderDrafts } from './memory/shihaiseed.ts';
 import { deriveMood, renderMoodLine } from './memory/moodderive.ts';
 import { inventoryCapabilities, renderCapabilitiesShort } from './memory/toolself.ts';
@@ -72,14 +86,14 @@ import { relativeWhen } from './memory/context.ts';
 import { coreQuery, resolveTimeWindow } from './memory/timequery.ts';
 // ⑦ 学习 / ③ 容量（2026-10-29 6号）：consolidate() 以前生产里零调用，这里接真实入口。
 import {
-  checkCapacity, indexOverBudget, loadMaintainState, recordCapacity, runConsolidation,
-  shouldConsolidate, type MaintainState,
+  checkCapacity, indexOverBudget, loadMaintainState, recordCapacity, runScheduledConsolidation,
+  type MaintainState,
 } from './memory/maintain.ts';
 import { computeSelfNumbers } from './brain/selfstate.ts';
 // 识海备份（2026-10-30 主人拍板）：识海 compact() 会原地重写丢掉 op 历史，而它自己零备份。
 // 备份**跟着 Coo 的生命周期走**；逻辑只有一份（memory/shihaibackup.ts），CLI 也 import 它。
 import {
-  readBackupState, runShihaiBackup, shihaiBackupDue,
+  runShihaiBackup,
 } from './memory/shihaibackup.ts';
 // 情绪状态机（2026-10-29，照人味的结构；主人提醒后改的方向）
 import { EMPTY_MOOD, driftMood, moodHint, moodValence, reactToText, type MoodState } from './memory/emotion.ts';
@@ -106,15 +120,16 @@ import { loadNotes } from './memory/notes.ts';
 // 一辈子只命中一次，热库只留近 14 天，不翻冷库就等于永远想不起来。
 import { loadCold, coldContains, invalidateColdCache, loadColdIndex } from './memory/splitdb.ts';
 // 2026-10-30（fish_memory(action="recall")）：识海只读数据源 + 对齐/渲染（都不 import 识海的包，自己重放 journal）
-import { loadPoints, matchPoints } from './memory/shihai.ts';
+import { loadPoints, matchPoints, pointersIn, shihaiLoadStats } from './memory/shihai.ts';
 import { MOODS } from './memory/shihaitypes.ts';
 import { factCheck } from './factcheck.ts';
 import { suggestFlowEntry, flowPrompt } from './flow.ts';
 import { fallbackMood } from './mood.ts';
 import { align as alignReceipt, renderReceipt } from './memory/fishrecall.ts';
+import { readFeastDay, renderFeastDay, recordFeastMoment, settleFeastDay, feastDateOf, feastDateNow, feastDatePrevious, feastSummaryText } from './memory/feastday.ts';
 import { fpOfEntry } from './memory/fingerprint.ts';
 // 2026-10-30（D-2）入库判重要按**入库时的脱敏口径**比正文，否则永远不相等（见 normText 注释）
-import { scrubSensitive } from './memory/sanitize.ts';
+import { scrubSensitive, scrubText } from './memory/sanitize.ts';
 // 2026-10-30（V-1）本地向量召回：任何一步不可用 → **什么都不传**（等价纯 BM25）
 // 2026-10-30（N-1）：独立第二道闸「这句不是话题」（[调用]/[系统]/做了:/选了第 N 项/[星邮消息]）。
 // 注意：**不要并进 isMetaTalk** —— 那条是"元对话"判据，混一起会误杀真命题。
@@ -136,11 +151,11 @@ import { touchMemories } from './memory/touch.ts';
 import { annotationsByEntry, annotationsFile, appendAnnotation, canAnnotate, loadAnnotations, renderAnnotated, type Annotation } from './memory/annotate.ts';
 import { loadMind, saveMind, addWant, listMind, doneMind, dropMind } from './mind.ts';
 import { loadNotes as loadLearnNotes, saveNotes, addNote, searchNotes, forgetNote, type NoteKind } from './learn.ts';
-import { loadSummaries, saveSummaries, buildSummaryPrompt, type PerceptEvent } from './perceive.ts';
+import { loadSummaries, createPerceptSummary, appendSummary, perceptEventFromEntry, summaryQuality, buildSummaryPrompt, type PerceptEvent } from './perceive.ts';
 import { loadGoals, saveGoals, addGoal, addGap, markGoal, listGoals, type GapKind } from './goals.ts';
 // humanlike 三块替身（2026-10-31 主人 m02876 批准）：交情 / 作息 / 一起过的时间，为卸 humanlike 做准备
 import { loadAffinity, saveAffinity, handleAffinityGet, handleAffinityAdjust, handleAffinityList, renderAffinityPrompt, DEFAULT_AFFINITY_CONFIG, type AffinityGetArgs, type AffinityAdjustArgs } from './affinity.ts';
-import { loadLife, saveLife, tick as lifeTick, renderLifePrompt, snapshotText, fishLifeSet, fishLifeEvent, fishLifeNow, deriveMoodFromShihai, LIFE_DEFAULTS, type LifeContext } from './life.ts';
+import { loadLife, saveLife, renderLifePrompt, snapshotText, fishLifeSet, fishLifeEvent, fishLifeNow, deriveMoodFromShihai, type LifeContext } from './life.ts';
 import { loadTogether, saveTogether, fishTogetherNote, fishTogetherThread, fishTogetherRecall, fishTogetherResolve, renderTogetherPrompt, togetherWho, TOGETHER_DEFAULTS, type NoteArgs, type ThreadArgs, type RecallArgs, type ResolveArgs } from './together.ts';
 
 /**
@@ -150,6 +165,7 @@ import { loadTogether, saveTogether, fishTogetherNote, fishTogetherThread, fishT
  * QQ 号是机器人账号；昵称用于 memory 行里的说话人（和入站行同格式）。
  */
 const oneLine = (v: unknown, max = 300): string => String(v ?? '').split(String.fromCharCode(10)).join(' ').split(String.fromCharCode(13)).join(' ').trim().slice(0, max);
+const requestedEntryId = (query: string): string => /(?:^|\s|，|,)id\s*=\s*([^\s，,]{4,})/.exec(query)?.[1] ?? '';
 /** 自己的账号与显示名来自配置（2026-11-04 打包前抽出，源码不留号码） */
 const SELF_QQ = (): string => currentIdentity().selfQQ;
 const SELF_NAME = (): string => selfLabel();
@@ -233,12 +249,51 @@ function nowLine(tz: string): string {
 export interface FishToolsWorldOptions {
   cfg: FishToolsConfigSection;
   secret: (name: string) => string | undefined;
+  /** Trusted offline hosts may suppress this local listener; ordinary hosts keep it. */
+  starServer?: boolean;
+  readNativeStar?: (filters: unknown) => Promise<unknown>;
+  readNativeDiagnostics?: () => unknown;
+  readNativeStatus?: () => string;
+  nativeUiAllowed?: () => boolean;
+  readWorkspaceFiles?: (params: Record<string, unknown>) => Promise<unknown> | unknown;
+  readWorkspaceFile?: (params: { path: string; revision: string }) => Promise<unknown> | unknown;
+  readLearningState?: () => Promise<unknown> | unknown;
+  decideSkill?: (body: { action: 'approve' | 'retire'; targetId: string; expectedVersion: string }) => Promise<unknown> | unknown;
 }
 
 export class FishToolsWorld implements World {
   /** 装配层校验：World 实例的 id 必须与定义里的 id 一致，否则整个 World 判为 missing。 */
   readonly id = FISHTOOLS_ID;
   private host: WorldHost | null = null;
+  /** Installed by trusted Core assembly, never by a model/config field. A
+   * retired integrated capability must not silently reactivate legacy paths. */
+  private integratedMemory(): boolean {
+    return (this.host as (WorldHost & { memoryRuntimePort?: { mode?: string } }) | null)?.memoryRuntimePort?.mode === 'integrated';
+  }
+
+  attachNativeStarReader(readNativeStar: (filters: unknown) => Promise<unknown>): void {
+    if (typeof readNativeStar !== 'function') throw new Error('STAR_READER_REQUIRED');
+    Object.defineProperty(this.opts, 'readNativeStar', {value: readNativeStar, enumerable: true, configurable: true});
+  }
+
+  attachNativeDiagnosticsReader(readNativeDiagnostics: () => unknown): void {
+    if (typeof readNativeDiagnostics !== 'function') throw new Error('NATIVE_DIAGNOSTICS_READER_REQUIRED');
+    Object.defineProperty(this.opts, 'readNativeDiagnostics', {value: readNativeDiagnostics, enumerable: true, configurable: true});
+  }
+
+  attachNativeUiPolicy(nativeUiAllowed: () => boolean): void {
+    if (typeof nativeUiAllowed !== 'function') throw new Error('NATIVE_UI_POLICY_REQUIRED');
+    Object.defineProperty(this.opts, 'nativeUiAllowed', {value:nativeUiAllowed, enumerable:true, configurable:true});
+  }
+
+  readNativeMemorySettings() {
+    return readNativeFishtoolsSettings(this.opts.cfg);
+  }
+
+  onHandoffEnded(): void {
+    const port = (this.host as (WorldHost & { memoryRuntimePort?: { onHandoffEnded?: () => void } }) | null)?.memoryRuntimePort;
+    port?.onHandoffEnded?.();
+  }
   /** 事件折叠闸（2026-11-01）：高频来源攒够 K 条折成一行摘要，原文留事件库按需展开。 */
   private foldGate: EventFoldGate | null = null;
   /** 守夜（2026-11-04）：她不在时接住高价值外部事件，够了才叫醒一次。 */
@@ -248,9 +303,18 @@ export class FishToolsWorld implements World {
   /** chatKey → 最近用过的文件名（避免连着同一张）。 */
   private readonly recentlyUsed = new Map<string, Set<string>>();
   /** 记忆召回：entries.jsonl 的 10 分钟缓存（文件变化才重读），避免每轮都扫盘。 */
-  private memoryCache: { at: number; mtime: number; entries: ReturnType<typeof loadEntries> } | null = null;
+  private memoryCache: { at: number; mtime: number; rev: string; policy?: string; entries: ReturnType<typeof loadEntries> } | null = null;
   /** 环境块缓存：同样的内容不要每轮重算（保护 prompt 前缀缓存）。 */
   private memoryBlockCache: { at: number; block: string; stamp?: string } | null = null;
+  /**
+   * 2026-11-06（P0）：ENV_PROMPT.md 里真实引用了哪些 `{{fishtools.xxx}}`。
+   * 前缀只算被引用的块 —— 未被引用的块（life / together / affinity / memory / identity …）
+   * 以前也会被无脑计算，其中 lifeBlock() 每轮都会 loadPoints() 重放 510KB 的识海 journal，
+   * 还顺手 lifeTick()+saveLife() 写盘。这些副作用对前缀零贡献，现在全部跳过。
+   */
+  private envPromptRefsCache: { at: number; refs: Set<string> } | null = null;
+  /** 入库循环防重入（2026-11-06：pending 重判也在这个循环里，重叠会重复抢批）。 */
+  private ingestBusy = false;
   /** 检索日志（retrieve.jsonl）路径。 */
   private retrieveLogFile(): string {
     return join(String(this.opts.cfg.memory?.dir ?? ''), 'retrieve.jsonl');
@@ -301,10 +365,20 @@ export class FishToolsWorld implements World {
    * 换来轮询不再被 450ms 卡住。
    */
   private idxCache: { version: string; index: SearchIndex; entries: Entry[] } | null = null;
-  private idxRebuilding = false;
   private idxLastBuildMs = 0;
   /** 归档解析失败告警的节流（30 分钟一次，别刷屏） */
   private lastParseWarnAt = 0;
+
+  /** Route the authoritative hot-store append through the host publication barrier when available. */
+  private async appendMemoryEntries(
+    file: string,
+    entries: Entry[],
+    options: Parameters<typeof appendEntries>[2],
+    operation: string | WorldMemoryWriteRequest,
+  ) {
+    const request = typeof operation === 'string' ? { operation, files: [file] } : operation;
+    return appendWorldMemory(this.host, request, entries, () => appendEntries(file, entries, options));
+  }
   /**
    * 铁律提醒节流（2026-10-29 16:0x 事故后加）：
    *   · `ruleAlertAt`：每条规矩上次提醒的时间 —— 同一条 10 分钟内只提醒一次
@@ -439,10 +513,11 @@ export class FishToolsWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    this.stopping = false;
     this.host = host;
     this.startedAt = Date.now();
     // 事件折叠闸（2026-11-01）：高频来源折成一行摘要；配置每次 tick 现读 cfg.fold，WebUI 改了即生效。
-    try {
+    if (!this.integratedMemory()) try {
       const logLine = (message: string): void => {
         const logger = host.log as unknown as { info?: (m: string) => void; warn?: (m: string) => void };
         if (typeof logger.info === 'function') logger.info(message);
@@ -478,7 +553,7 @@ export class FishToolsWorld implements World {
      * 为什么必须在启动时就喊：群友装上后看到的只是"面板空白、召回空手"，
      * 完全不知道是路径没解析对。在这里一次性把结论打进日志，出问题时一眼可见。
      */
-    try {
+    if (!this.integratedMemory()) try {
       const diag = diagnosePaths();
       if (!diag.ok) {
         host.log.warn(`[鱼脑] 路径体检不通过：${diag.problems.join(' ｜ ')}`);
@@ -492,7 +567,7 @@ export class FishToolsWorld implements World {
     // 记忆沉淀：把 QQ 对话按「天/会话」落盘到工作区，她以后能自己翻。
     // 设计取舍：不做 LLM 摘要（会烧钱、world 也没有自己的模型通道），只做**忠实归档**；
     // 她需要时用 list_files / grep_files 自己查。零 token，纯本地。
-    try {
+    if (!this.integratedMemory()) try {
       const raw = await readFile(this.archiveStateFile(), 'utf8');
       const st = JSON.parse(raw) as { cursor?: number };
       if (typeof st.cursor === 'number' && st.cursor >= 0) this.archiveCursor = st.cursor;
@@ -501,15 +576,17 @@ export class FishToolsWorld implements World {
       this.archiveCursor = Math.max(0, host.store.latestCursor() - 50);
     }
     const sec = Math.max(30, Math.min(3600, Number(this.opts.cfg.memory?.intervalSec) || 120));
-    this.archiveTimer = setInterval(() => void this.archiveTick(), sec * 1000);
-    this.archiveTimer.unref?.();
-    setTimeout(() => void this.archiveTick(), 4000);
+    if (!this.integratedMemory()) {
+      this.archiveTimer = this.ownedInterval(() => void this.archiveTick(), sec * 1000);
+      this.archiveTimer.unref?.();
+      this.ownedTimeout(() => void this.archiveTick(), 4000);
+    }
     // 自动回想：每 1.5s 看一次事件库，来了新消息就先检索记忆，命中就当成「想起来了」推回上下文。
     // 这是「大脑装在她身上」的关键一步：不是等她主动调 fish_memory，而是被消息触发。
     this.watchCursor = host.store.latestCursor();
     // V-02：原来没有 .catch —— 逃逸异常只进 unhandledRejection，游标又已推到批末，
     //       这一批剩下的事件就永久不会再被回想了（就是 P0-3 那个 bug 的 throw 版）。
-    this.recallTimer = setInterval(
+    if (!this.integratedMemory()) this.recallTimer = this.ownedInterval(
       () =>
         void this.autoRecallTick().catch((err: unknown) => {
           try {
@@ -520,26 +597,28 @@ export class FishToolsWorld implements World {
         }),
       1500
     );
-    this.recallTimer.unref?.();
+    this.recallTimer?.unref?.();
     // 增量抽取：进一句就长一条记忆。独立定时器，空闲也跑（5 分钟一次；启动 8 秒后先跑一遍）。
-    this.ingestTimer = setInterval(() => void this.ingestNewArchive().catch(() => undefined), 5 * 60 * 1000);
-    this.ingestTimer.unref?.();
-    setTimeout(() => void this.ingestNewArchive().catch(() => undefined), 8000);
+    if (!this.integratedMemory()) {
+      this.ingestTimer = this.ownedInterval(() => void this.ingestNewArchive().catch(() => undefined), 5 * 60 * 1000);
+      this.ingestTimer.unref?.();
+      this.ownedTimeout(() => void this.ingestNewArchive().catch(() => undefined), 8000);
+    }
     // ⑦ 学习 / 整理：把 consolidate() 六算子接进运行流程（以前生产零调用）
     this.scheduleMaintain();
     // 识海备份：跟着 Coo 生命周期走（每 6 小时查、每天最多真跑一次、启动 5 分钟后先跑）
-    this.scheduleShihaiBackup();
+    if (!this.integratedMemory()) this.scheduleShihaiBackup();
     // 主循环节拍器（③动机到期 / ⑥学习缺口 / ⑤心流入口）：让八格不空转，定时软提示。
     this.scheduleCycle();
     this.scheduleShihaiNudge();
     // 2026-11-02：启动 8 秒后核对一次「事件 vs md」缺口（被强杀时唯一可查的证据）
-    { const _r = setTimeout(() => { void this.replayMissed().then(() => this.reportArchiveGap()).catch(() => undefined); }, 6000); _r.unref?.(); }
+    if (!this.integratedMemory()) { const _r = this.ownedTimeout(() => { void this.replayMissed().then(() => this.reportArchiveGap()).catch(() => undefined); }, 6000); _r.unref?.(); }
     // 复盘格（后台八格第一个）：定时回头看，提醒用 fish_annotate 打复盘批注（30 分钟一次，独立于感知节拍器）。
     this.scheduleReview();
-    this.scheduleDailyHealth();
+    if (!this.integratedMemory()) this.scheduleDailyHealth();
     // 3D 星图（2026-10-31 主人要前端）：起一个只听 127.0.0.1 的小服务，
     // 独立网页发 scene（不被应用外壳包着），数据直接读记忆文件。起不来不影响世界运行。
-    try {
+    if ((!this.integratedMemory() || typeof this.opts.readNativeStar === 'function') && this.opts.starServer !== false) try {
       const memDir = String(this.opts.cfg.memory?.dir ?? '').trim();
       const bundlePath = fileURLToPath(new URL('../dist/star.js', import.meta.url));
       const started = await startStarServer({
@@ -549,6 +628,23 @@ export class FishToolsWorld implements World {
         log: (m) => host.log.info(m),
         // 节拍器/复盘的时间戳只在内存里，这里给面板一份实时快照
         statusHtml: () => this.renderStatusHtml(),
+        ...(this.integratedMemory() ? { nativeData: {
+          readGraph: async (filters: Record<string, unknown>) => {
+            if (this.opts.nativeUiAllowed?.() !== true || !this.opts.readNativeStar) throw new Error('FISHBRAIN_LOCAL_HTTP_REQUIRED');
+            return this.opts.readNativeStar({ limit: 6000, ...filters });
+          },
+          readSettings: () => this.readNativeMemorySettings(),
+          readDiagnostics: () => {
+            if (this.opts.nativeUiAllowed?.() !== true || !this.opts.readNativeDiagnostics) throw new Error('FISHBRAIN_DIAGNOSTICS_UNAVAILABLE');
+            return this.opts.readNativeDiagnostics();
+          },
+          allowed: () => this.opts.nativeUiAllowed?.() === true,
+          coreConfigUrl: process.env.CORTICO_WEB_CONFIG_URL || 'http://127.0.0.1:17788/api/config',
+          readWorkspaceFiles: this.opts.readWorkspaceFiles,
+          readWorkspaceFile: this.opts.readWorkspaceFile,
+          readLearningState: this.opts.readLearningState,
+          decideSkill: this.opts.decideSkill,
+        }, settingsBundlePath: fileURLToPath(new URL('../dist/fishbrain-settings.js', import.meta.url)), settingsStylePath: fileURLToPath(new URL('../dist/fishbrain-settings.css', import.meta.url)) } : {}),
         runtime: () => ({
           startedAt: this.startedAt,
           port: this.starServingPort,
@@ -599,6 +695,7 @@ export class FishToolsWorld implements World {
    * 主人 03:38 问：这条是「让她尽量写」的实际抓手。阈值照旧 20 轮，文案工具名换成 fish_*。
    */
   onTurnEnded(): void {
+    if (this.integratedMemory()) return;
     try {
       const every = 20; // 对齐识海 consolidateEvery 默认 20
       this.turns += 1;
@@ -621,11 +718,21 @@ export class FishToolsWorld implements World {
     }
   }
 
-  /** 闲逛见闻提醒：扫见闻层里「只看没写感受」的行，带线索提一句，一天最多 3 次，不糊脸。 */
+  /**
+   * 闲逛见闻提醒：扫见闻层里「只看没写感受」的行，带线索提一句，一天最多 3 次，不糊脸。
+   *
+   * 2026-11-10（89dd 评估 §7.3 ②）加 owner-side 判断：这条提醒是 contextDelivery:'deliver'，
+   * **当场子往上下文里投** —— 在群里投，就等于当着所有人念她看了什么（clue 还是 what 的前 20 字）。
+   * 所以只在主人这一侧（桌宠 / 主人私聊）投；拿不准就不投（宁可不提醒）。线索本身也过一遍脱敏。
+   */
   private remindUnfilledSeen(): void {
     try {
-      const memDir = String(cfg.memory?.dir ?? '').trim();
+      // 2026-11-10 修（原状：这里的 `cfg` 是裸标识符，本文件没有模块级 cfg → 运行时
+      // ReferenceError: cfg is not defined，被下面那个 catch 吃掉，这条见闻提醒一直没投过）：
+      // 改成 this.opts.cfg.memory?.dir。owner-side 闸与脱敏已就位 —— 只在主人这一侧、一天 ≤3 次。
+      const memDir = String(this.opts.cfg.memory?.dir ?? '').trim();
       if (!memDir) return;
+      if (!this.currentIsOwnerSide()) return;
       const today = new Date();
       const day = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
       if (this.seenRemind.day !== day) this.seenRemind = { day, count: 0 };
@@ -633,7 +740,7 @@ export class FishToolsWorld implements World {
       const unfilled = unfilledSeen(memDir);
       if (!unfilled.length) return;
       this.seenRemind.count += 1;
-      const clue = unfilled.slice(0, 3).map((r) => `「${String(r.what).slice(0, 20)}」`).join('、');
+      const clue = unfilled.slice(0, 3).map((r) => `「${scrubText(String(r.what).slice(0, 20))}」`).join('、');
       void this.host
         ?.pushEvent({
           type: 'fishtools.seen-remind',
@@ -650,7 +757,40 @@ export class FishToolsWorld implements World {
     }
   }
 
+  private timerEpoch = 0;
+  private stopping = false;
+  private ownedTimeouts = new Set<ReturnType<typeof setTimeout>>();
+  private ownedIntervals = new Set<ReturnType<typeof setInterval>>();
+
+  private ownedTimeout(callback: () => void, delay: number): ReturnType<typeof setTimeout> {
+    const epoch = this.timerEpoch;
+    const timer = setTimeout(() => {
+      this.ownedTimeouts.delete(timer);
+      if (epoch === this.timerEpoch) callback();
+    }, delay);
+    this.ownedTimeouts.add(timer);
+    return timer;
+  }
+
+  private ownedInterval(callback: () => void, delay: number): ReturnType<typeof setInterval> {
+    const epoch = this.timerEpoch;
+    const timer = setInterval(() => {
+      if (epoch === this.timerEpoch) callback();
+    }, delay);
+    this.ownedIntervals.add(timer);
+    return timer;
+  }
+
   async stop(): Promise<void> {
+    this.stopping = true;
+    // Invalidate queued callbacks before awaiting the final archive flush.
+    this.timerEpoch++;
+    for (const timer of this.ownedTimeouts) clearTimeout(timer);
+    this.ownedTimeouts.clear();
+    for (const timer of this.ownedIntervals) clearInterval(timer);
+    this.ownedIntervals.clear();
+    this.shihaiNudgeTimer = null;
+
     if (this.archiveTimer) clearInterval(this.archiveTimer);
     this.archiveTimer = null;
     // 2026-11-02 主人要求：退出前把待写队列冲一遍，别让重启吃掉最后 2 分钟的话。
@@ -696,12 +836,13 @@ export class FishToolsWorld implements World {
 
   /** 排上巩固检查：启动后 firstCheckSec 看一眼，之后每 checkEverySec 看一眼（都可配）。 */
   private scheduleMaintain(): void {
+    if (this.integratedMemory()) return;
     const m = this.opts.cfg.memory?.consolidate;
     const firstSec = Math.max(20, Math.min(6 * 3600, Number(m?.firstCheckSec) || 300));
     const everySec = Math.max(60, Math.min(12 * 3600, Number(m?.checkEverySec) || 1800));
-    const t = setTimeout(() => void this.maintainTick(), firstSec * 1000);
+    const t = this.ownedTimeout(() => void this.maintainTick(), firstSec * 1000);
     t.unref?.();
-    this.maintainTimer = setInterval(() => void this.maintainTick(), everySec * 1000);
+    this.maintainTimer = this.ownedInterval(() => void this.maintainTick(), everySec * 1000);
     this.maintainTimer.unref?.();
   }
 
@@ -715,9 +856,9 @@ export class FishToolsWorld implements World {
   private scheduleShihaiBackup(): void {
     const firstSec = 5 * 60;
     const everySec = 6 * 3600;
-    const t = setTimeout(() => void this.shihaiBackupTick(), firstSec * 1000);
+    const t = this.ownedTimeout(() => void this.shihaiBackupTick(), firstSec * 1000);
     t.unref?.();
-    this.shihaiBackupTimer = setInterval(() => void this.shihaiBackupTick(), everySec * 1000);
+    this.shihaiBackupTimer = this.ownedInterval(() => void this.shihaiBackupTick(), everySec * 1000);
     this.shihaiBackupTimer.unref?.();
   }
 
@@ -731,13 +872,15 @@ export class FishToolsWorld implements World {
    * 独立于感知节拍器（cycleTick 往前看压摘要，reviewTick 往后看打批注），别把两个提醒混在一条里。
    */
   private scheduleReview(): void {
-    const t = setTimeout(() => void this.reviewTick().catch(() => undefined), 60_000);
+    if (this.integratedMemory()) return;
+    const t = this.ownedTimeout(() => void this.reviewTick().catch(() => undefined), 60_000);
     t.unref?.();
-    this.reviewTimer = setInterval(() => void this.reviewTick().catch(() => undefined), 30 * 60_000);
+    this.reviewTimer = this.ownedInterval(() => void this.reviewTick().catch(() => undefined), 30 * 60_000);
     this.reviewTimer.unref?.();
   }
 
   private async reviewTick(): Promise<void> {
+    if (this.integratedMemory()) return;
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
     if (!dir) return;
     const host = this.host;
@@ -787,14 +930,16 @@ export class FishToolsWorld implements World {
    * 证明历史没被改坏（行数只增不减 + 前 N 行哈希不变）。
    */
   private scheduleDailyHealth(): void {
+    if (this.integratedMemory()) return;
     const tick = () => void this.dailyHealthTick().catch(() => undefined);
-    this.dailyHealthTimer = setInterval(tick, 60 * 60_000);
+    this.dailyHealthTimer = this.ownedInterval(tick, 60 * 60_000);
     this.dailyHealthTimer.unref?.();
-    const t = setTimeout(tick, 30_000);
+    const t = this.ownedTimeout(tick, 30_000);
     t.unref?.();
   }
 
   private async dailyHealthTick(): Promise<void> {
+    if (this.integratedMemory()) return;
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
     if (!dir) return;
     const host = this.host;
@@ -871,6 +1016,21 @@ export class FishToolsWorld implements World {
     } catch { /* ignore */ }
 
     host.log.info(`[鱼脑] ${dayKey} 记忆=${nValid}(无效${nInvalid}) 识海=${nShihai} 情绪=${nEmotions} 证据=${nProv} 对账=${ledger}`);
+
+    // 2026-11-06（P0）：每天一次记忆目录卫生 —— 台账轮转 / 孤儿 emotion 清理 / 废弃备份外迁。
+    // 放这里是因为它在 00:20 后只跑一次，和「每日一行」同一个闸。
+    try {
+      const dataDir = join(dir, '..', '..', 'data', 'fishtools');
+      const maint = runP0Maintenance(dir, dataDir, {});
+      const em = maint.emotions;
+      const bk = maint.backups;
+      host.log.info(
+        `[鱼脑·卫生] 台账轮转 ${maint.ledger.rotated} 本；情绪清 ${em.removed} 行` +
+        `（孤儿 ${em.orphan} / 总 ${em.before} → ${em.after}）；废弃备份外迁 ${Math.round((bk.bytes / 1024 / 1024) * 100) / 100} MB（${bk.moved.length} 项）`,
+      );
+    } catch (err) {
+      host.log.warn(`[鱼脑·卫生] 失败（不影响记账）：${(err as Error)?.message || err}`);
+    }
   }
 
   // ─────────────────────── 主循环节拍器（2026-10-31 主人拍板「发电机」） ───────────────────────
@@ -882,10 +1042,11 @@ export class FishToolsWorld implements World {
    *       把「压摘要任务 + 素材」交给主模型去调 fish_check(action="perceive") save。
    */
   private scheduleCycle(): void {
+    if (this.integratedMemory()) return;
     const everySec = Math.max(180, Math.min(3600, Number(this.opts.cfg.memory?.recall?.unified?.cycleSec) || 600));
-    const t = setTimeout(() => void this.cycleTick().catch(() => undefined), 15000);
+    const t = this.ownedTimeout(() => void this.cycleTick().catch(() => undefined), 15000);
     t.unref?.();
-    this.cycleTimer = setInterval(() => void this.cycleTick().catch(() => undefined), everySec * 1000);
+    this.cycleTimer = this.ownedInterval(() => void this.cycleTick().catch(() => undefined), everySec * 1000);
     this.cycleTimer.unref?.();
   }
 
@@ -903,15 +1064,17 @@ export class FishToolsWorld implements World {
    * 文案里明写「没有就什么都不用做」，不逼她硬凑。
    */
   private scheduleShihaiNudge(): void {
+    if (this.integratedMemory()) return;
     const everySec = 2 * 3600;
-    const t = setTimeout(() => void this.shihaiNudgeTick().catch(() => undefined), 5 * 60 * 1000);
+    const t = this.ownedTimeout(() => void this.shihaiNudgeTick().catch(() => undefined), 5 * 60 * 1000);
     t.unref?.();
-    this.shihaiNudgeTimer = setInterval(() => void this.shihaiNudgeTick().catch(() => undefined), everySec * 1000);
+    this.shihaiNudgeTimer = this.ownedInterval(() => void this.shihaiNudgeTick().catch(() => undefined), everySec * 1000);
     this.shihaiNudgeTimer.unref?.();
   }
 
   /** 识海提示：看「距上次写识海多久」+「这期间她说了多少话」，够了就敲一次。只读，不写任何数据。 */
   private async shihaiNudgeTick(): Promise<void> {
+    if (this.integratedMemory()) return;
     const host = this.host;
     if (!host) return;
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
@@ -1026,6 +1189,9 @@ export class FishToolsWorld implements World {
   }
 
   private async cycleTick(): Promise<void> {
+    if (this.integratedMemory()) return;
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
     if (!dir) return;
     const host = this.host;
@@ -1051,7 +1217,6 @@ export class FishToolsWorld implements World {
       return;
     }
     const fresh = entries.filter((e) => (Date.parse(String(e.t ?? '')) || 0) > this.lastCycleEntryAt);
-    this.lastCycleEntryAt = latest;
     // 2026-11-02：③④ 到期就敲一次（跟有没有新条目无关；没到期就整段不出现）
     const _due = this.dueLines(dir, join(dir, '..', '..', 'data', 'fishtools'));
     if (_due.length) {
@@ -1063,13 +1228,9 @@ export class FishToolsWorld implements World {
     if (!fresh.length) return;
 
     // 2. 生成压摘要素材（与 fish_check(action="perceive") recent 同构；截断过长的正文避免塞爆上下文）
-    const events: PerceptEvent[] = fresh.map((e) => ({
-      at: Date.parse(String(e.t ?? '')) || 0,
-      speaker: String(e.src?.speaker ?? ''),
-      text: String(e.text ?? '').slice(0, 240),
-      ref: 'fish:' + e.id,
-    }));
-    const prompt = buildSummaryPrompt(events);
+    const events: PerceptEvent[] = fresh.map(perceptEventFromEntry).filter((event) => event.evidenceKind !== 'derived-summary');
+    if (!events.length) return;
+    const prompt = buildSummaryPrompt(events.map((event) => ({ ...event, text: event.text.slice(0, 240) })));
     const sumFile = join(dir, '..', '..', 'data', 'fishtools', 'summaries.json');
 
     // 3. 压摘要：有 cognition 就自己压并落盘；否则 pushEvent 交给主模型调 fish_check(action="perceive") save
@@ -1077,24 +1238,18 @@ export class FishToolsWorld implements World {
     if (cog) {
       try {
         const res = await cog.request({ brief: prompt });
+        if (epoch !== this.timerEpoch || this.stopping) return;
         if ('error' in res) {
           host.log.warn(`主循环节拍器压摘要失败：${res.error}`);
           return;
         }
         const text = String(res.text ?? '').trim();
         if (!text) return;
-        const list = loadSummaries(sumFile);
-        list.push({
-          id: 'p_' + Date.now(),
-          fromAt: events[0]?.at ?? 0,
-          toAt: events[events.length - 1]?.at ?? 0,
-          text,
-          refs: events.map((e) => e.ref).filter((v, i, a) => a.indexOf(v) === i),
-          createdAt: new Date().toISOString(),
-        });
-        saveSummaries(sumFile, list);
+        appendSummary(sumFile, createPerceptSummary(events, text));
+        this.lastCycleEntryAt = latest;
         host.log.info(`主循环节拍器：${fresh.length} 条新对话压成 1 条感知摘要`);
       } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
         host.log.warn(`主循环节拍器压摘要失败：${(err as Error).message}`);
       }
       return;
@@ -1115,6 +1270,7 @@ export class FishToolsWorld implements World {
         text: `【主循环节拍器】这段时间有 ${fresh.length} 条新对话，把它压成 1~2 句话，用 fish_check(action="perceive") save 存进感知（只说发生了什么、谁说了什么；refs 带上回指指针）。\n\n${prompt}\n\n（顺手看一眼：这一段里有没有「明显的情绪起伏」或「没做完的事」？有且值得记，就用 fish_note(action="remember") 记一条带感受的识海点；没有就跳过，别硬凑。）\n（再扫一眼：有没有「想做的」或「缺的 / 不会的」？想做 → fish_want 记一条惦记；缺 / 不会 → fish_want(action="goal") 记一条缺口。没有就跳过，宁少勿多。）`,
       });
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       host.log.warn(`主循环节拍器推送失败：${(err as Error).message}`);
     }
   }
@@ -1142,6 +1298,7 @@ export class FishToolsWorld implements World {
 
   /** 累计加分，≥门槛就提前敲（不依赖兜底钟）。门槛默认 12，config `memory.recall.unified.cycleScore` 可调（夹 8~30，盯半天太密就往 18/20 抬）。 */
   private addCycleScore(n: number): void {
+    if (this.integratedMemory()) return;
     this.cycleScore += n;
     const threshold = Math.max(8, Math.min(30, Number(this.opts.cfg.memory?.recall?.unified?.cycleScore) || 12));
     if (this.cycleScore >= threshold) {
@@ -1154,6 +1311,9 @@ export class FishToolsWorld implements World {
    * 不依赖 entries.jsonl 的 ingest 节奏（要紧话 1 分钟内就能敲），压摘要交给主模型调 fish_check(action="perceive")。
    */
   private async punchCycle(reason: string): Promise<void> {
+    if (this.integratedMemory()) return;
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     const now = Date.now();
     if (now - this.lastPunchAt < 60_000) return;
     this.lastPunchAt = now;
@@ -1171,6 +1331,7 @@ export class FishToolsWorld implements World {
         text: `【主循环节拍器·插队】${reason}。看一眼最近这几分钟的对话，把要紧的压成 1~2 句话用 fish_check(action="perceive") save 存进感知；顺手看看有没有「想做的」→fish_want、有没有「缺的 / 不会的」→fish_want(action="goal")、有没有「明显的情绪或没做完的事」→fish_note(action="remember")。没有就跳过，宁少勿多。`,
       });
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       host.log.warn(`主循环节拍器插队推送失败：${(err as Error).message}`);
     }
   }
@@ -1196,14 +1357,9 @@ export class FishToolsWorld implements World {
       // 识海根：和 memory/shihai.ts 用同一个口径（unified.shihaiDir 覆盖，否则从记忆目录上跳两级）
       const override = String(unified?.shihaiDir ?? '').trim();
       const shihaiRoot = override || join(dir, 'shihai');
-      // 每日闸：先看状态（不碰 journal），今天备份过就直接跳过
-      const gate = shihaiBackupDue(readBackupState(backupDir), new Date());
-      if (!gate.due) {
-        host.log.info('[鱼脑·识海备份] 跳过：今天已备份');
-        return;
-      }
       const res = runShihaiBackup({ shihaiRoot, backupDir });
       if (!res.ran) {
+        if (res.reason === 'already-today') { host.log.info('[鱼脑·识海备份] 跳过：今天已备份'); return; }
         if (res.reason === 'no-journal') host.log.info('[鱼脑·识海备份] 跳过：没找到识海 journal');
         else host.log.warn(`[鱼脑·识海备份] 跳过（${res.reason}）`);
         return;
@@ -1223,20 +1379,27 @@ export class FishToolsWorld implements World {
    * 失败只记 warn —— 整理是维护动作，绝不能因为它把召回/收发带崩。
    */
   private async maintainTick(): Promise<void> {
+    if (this.integratedMemory()) return;
     if (this.maintainBusy) return;
     const host = this.host;
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
     if (!host || !dir) return;
     const m = this.opts.cfg.memory?.consolidate;
     if (m?.enabled === false) return;
+    const publicationHost = host as WorldHost & { memoryWriteRequired?: boolean; memoryWritePort?: unknown };
+    if (publicationHost.memoryWriteRequired === true || publicationHost.memoryWritePort) {
+      // The current port publishes appends only. A local rewrite would leave
+      // the host's registered source out of sync.
+      host.log.warn('[鱼脑·巩固] CONSOLIDATION_PUBLICATION_REQUIRED，暂缓本地定时巩固');
+      return;
+    }
     this.maintainBusy = true;
     try {
-      const st = this.maintainState ?? loadMaintainState(dir);
+      const st = loadMaintainState(dir);
       this.maintainState = st;
-      const due = shouldConsolidate(st, Date.now(), m);
-      if (!due.run) return;
-      host.log.info(`[fishtools] 巩固开始（${due.reason}）`);
-      const res = runConsolidation({
+      // The shared entry recovers pending completion before deciding whether a
+      // new scheduled run is due; cached timing cannot skip that recovery.
+      const res = runScheduledConsolidation({
         dir,
         maintain: m,
         capacity: this.opts.cfg.memory?.capacity,
@@ -1273,13 +1436,18 @@ export class FishToolsWorld implements World {
   }
 
   private async autoRecallTickInner(): Promise<void> {
+    if (this.integratedMemory()) return;
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     const host = this.host;
     const cfg = this.opts.cfg;
     if (!host) return;
     // 2026-10-30 修复（H2）「醒来第一件事」：清理上下文之后的重认，**只注入一次**（内部事件，不进 entries）
     try {
       await this.maybeRehydrateHandoff();
+      if (epoch !== this.timerEpoch || this.stopping) return;
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       host.log.debug?.(`交接重认检查失败（不影响回想）：${(err as Error).message}`);
     }
     if (cfg.enabled === false || cfg.memory?.recall?.enabled === false) return;
@@ -1520,6 +1688,7 @@ export class FishToolsWorld implements World {
           this.logRetrieve(query, fresh.length, 0, true, [], { trigger: 'rule', chat: conv, pushed: true });
         }
       } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
         host.log.warn(`铁律提醒推送失败：${(err as Error).message}`);
       }
       // 规矩候选捕获（2026-10-28 主人定「捕获自动、生效手动」）：只写候选文件，
@@ -1550,6 +1719,7 @@ export class FishToolsWorld implements World {
             }
           }
         } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
           host.log.warn(`规矩候选捕获失败：${(err as Error).message}`);
         }
       }
@@ -1656,6 +1826,15 @@ export class FishToolsWorld implements World {
           // 长句候选池收窄（命中本来就少，池子大只是多花时间）
           poolTopK: kwMain ? Math.min(8, Number(cfg.memory?.recall?.poolTopK ?? 12)) : Number(cfg.memory?.recall?.poolTopK ?? 12),
           covMin: Number(cfg.memory?.recall?.covMin ?? 0.25),
+          // 🆕 2026-11-09 召回层改造（三项，默认全关 = 逐字节旧行为）：
+          //  1) covMode='rank'：覆盖度只当排序信号，不再在召回层砍人（实测 filter 口径出池仅 2.5 条）；
+          //  2) covScore>0：把覆盖度融回 final，否则真命中带着 0.03~0.11 的原始分被 0.25 地板全压掉；
+          //  3) gatePool>0：深池 —— 注入条数仍由 cap 决定，但召回层多留候选给闸门挑。
+          covMode: cfg.memory?.recall?.covMode === 'rank' ? ('rank' as const) : ('filter' as const),
+          covScore: Math.max(0, Math.min(1, Number(cfg.memory?.recall?.covScore ?? 0))),
+          gatePool: Math.max(0, Number(cfg.memory?.recall?.gatePool ?? 0)),
+          exactLookup: cfg.memory?.recall?.exactLookup !== false,
+          dedupe: Math.max(0, Math.min(1, Number(cfg.memory?.recall?.dedupe ?? 0))),
           cap: Number(cfg.memory?.recall?.cap ?? 2),
           stripEcho: cfg.memory?.recall?.stripEcho !== false,
           queries: extraQ,
@@ -1725,6 +1904,7 @@ export class FishToolsWorld implements World {
         echoStripped = rr.echoStripped;
         ms = Date.now() - t0;
       } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
         host.log.warn(`自动回想检索失败：${(err as Error).message}`);
         continue;
       }
@@ -1768,6 +1948,10 @@ export class FishToolsWorld implements World {
         entries: passedEntries,
         minShared: Number(cfg.memory?.recall?.minShared ?? 2),
         echoWindowMin: Number(cfg.memory?.recall?.echoWindowMin ?? 10),
+        // 🆕 2026-11-09：「刚说过」回声判据改拿**候选正文**比。旧口径拿 query 比，而 query 本身
+        // 就在同会话最近 10 分钟集合里 → 恒命中 → 整批候选被判回声（68 题回放/生产都是空手 98.4%）。
+        // config 保留 'query' 只为回滚 A/B。
+        echoRecentScope: cfg.memory?.recall?.echoRecentScope === 'query' ? 'query' : 'hit',
         dfMaxCount: Number(cfg.memory?.recall?.dfMaxCount ?? 8),
         crossChat: cfg.memory?.recall?.crossChat === true,
         // ①（2026-10-29 17:5x）自动回想默认**只准同场子**：群里只想起本群的事，
@@ -1782,6 +1966,28 @@ export class FishToolsWorld implements World {
           `回想闸：跨会话 ${gated.droppedCrossChat} / 回声 ${gated.droppedEcho} / 噪音 ${gated.droppedNoise} / 人物卡 ${gated.droppedPersona}，留 ${finalHits.length}`
         );
       }
+      /**
+       * P0-3（2026-11-10）只读影子：把这一轮的**真实候选**按「主体 × 形态」矩阵再判一遍并记台账。
+       *
+       * 三条约束（红队 R3「shadow 范围无边界」）：
+       *   · **不改注入**：下面用的仍然是 `finalHits`，这里一个字都不回写；
+       *   · **不抛**：整段在 `shadowTick()` 里 try/catch，影子坏了也不许影响她说话；
+       *   · **可关**：`memory.shadow.enabled` 默认 false，关着时连投影都不算。
+       */
+      this.shadowTick({
+        query,
+        hits: strong,
+        entries: passedEntries,
+        targetChats: [conv],
+        memoryDir,
+        gate: {
+          kept: finalHits.map((h) => String(h.id)),
+          droppedEcho: gated.droppedEcho,
+          droppedNoise: gated.droppedNoise,
+          droppedPersona: gated.droppedPersona,
+          droppedCrossChat: gated.droppedCrossChat,
+        },
+      });
       let pushed = false;
       /**
        * 2026-10-29 17:3x（桌宠体验②：「想起来了」总是事后才到）：
@@ -1857,6 +2063,7 @@ export class FishToolsWorld implements World {
           host.log.debug?.(`想起来了：批注提权 ${boost.size} 条、批注补位 ${ann.hits.length} 条`);
         }
       } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
         // 别静默吞：批注通道坏掉时要能从 debug 日志看出来（踩过"作用域错了被 catch 吃掉"的坑）
         host.log.debug?.(`批注召回通道失败：${(err as Error).message}`);
       }
@@ -2015,6 +2222,7 @@ export class FishToolsWorld implements World {
           // 2026-10-30 修复（P0-#5）：这几条算「本轮已推」，另外三条通道不再重复插入
           this.markPushed(usableHits.map((h) => String(h.id)));
         } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
           host.log.warn(`自动回想推送失败：${(err as Error).message}`);
         }
       }
@@ -2046,6 +2254,9 @@ export class FishToolsWorld implements World {
    * 同一条 reach 只补一次（记在 purpose-state.json 的 materialFor 里）。
    */
   private async reachMaterialTick(): Promise<void> {
+    if (this.integratedMemory()) return;
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     const host = this.host;
     if (!host) return;
     if (this.opts.cfg.brain?.reachMaterial?.enabled === false) return;
@@ -2062,6 +2273,7 @@ export class FishToolsWorld implements World {
       const evs = host.store.range({ fromCursor: Math.max(0, host.store.latestCursor() - 400), limit: 400 }) ?? [];
       let done = 0;
       for (const e of evs) {
+        if (epoch !== this.timerEpoch || this.stopping) return;
         if (e.type !== 'life.reach') continue;
         if (String(e.ts ?? '') < since) continue;
         const qq = String((e.meta as any)?.targetQQ ?? e.senderKey ?? '');
@@ -2090,15 +2302,20 @@ export class FishToolsWorld implements World {
           origin: 'internal',
           contextDelivery: 'deliver',
         });
+        if (epoch !== this.timerEpoch || this.stopping) return;
         done++;
       }
       if (done > 0) host.log.info(`鱼脑素材：给 ${done} 次主动搭话补了素材`);
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       host.log.warn(`鱼脑素材补给出错：${(err as Error).message}`);
     }
   }
 
   private async purposeTick(): Promise<void> {
+    if (this.integratedMemory()) return;
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     const host = this.host;
     if (!host) return;
     // ⚠️ 2026-10-29 路线 A：这里**不再依赖 humanlike 的 `life.reach`**。
@@ -2147,12 +2364,29 @@ export class FishToolsWorld implements World {
 
       const it: PurposeIntent = res.intent;
       const needLabel = it.need;
+      // 2026-11-11：素材的「年纪」必须写进提示。以前只给正文、不给时间，
+      // 模型会把 12 小时前的旧指令当成刚说的话（15:37「换构图」事故）。
+      const humanizeAge = (ms: number): string => {
+        const min = Math.round(ms / 60000);
+        if (min < 1) return '不到一分钟';
+        if (min < 60) return `${min} 分钟`;
+        const h = Math.round(min / 60);
+        if (h < 24) return `${h} 小时`;
+        return `${Math.round(h / 24)} 天`;
+      };
+      const matAtMs = it.material?.at ? Date.parse(it.material.at) : NaN;
+      const ageMs = Number.isFinite(matAtMs) ? Math.max(0, now - matAtMs) : NaN;
+      const ageLabel = Number.isFinite(ageMs) ? humanizeAge(ageMs) : '';
+      const matText = String(it.material?.text ?? '').slice(0, 120);
       const lines = [
         `【鱼脑·主动】你现在有点想主动找主人说话（冲动 ${res.urge.toFixed(2)}，方向：${needLabel} / ${it.action} / ${it.emotion}）。`,
-        `可以拿这件事开头：${it.material?.text?.slice(0, 120) ?? '（无具体素材，随口聊也行）'}`,
-        `记住：这是「你想说」不是「你该说」。如果你觉得这个时机不对、或者没什么可说的，就别发。`,
+        matText
+          ? `脑子里冒出来的由头（大约 ${ageLabel}以前的事，**不是刚刚发生的**）：${matText}`
+          : '这次没有具体由头，就是单纯想跟她说句话。',
+        `怎么开口：自然点，别像完成任务。这件事已经过去 ${ageLabel}，要提就像随口回忆，别用「刚才」「刚刚」这类词；要是觉得它已经聊完了、或者现在不合适，可以只随便搭一句，也可以干脆不发。`,
+        `记住：这是「你想说」不是「你该说」—— 别说教、别追问、别硬把话题塞给她。`,
       ];
-      host.pushEvent({
+      await host.pushEvent({
         type: 'brain.purpose',
         source: 'fishtools',
         senderKey: 'fishtools.purpose',
@@ -2161,11 +2395,13 @@ export class FishToolsWorld implements World {
         origin: 'internal',
         contextDelivery: 'deliver',
       });
+      if (epoch !== this.timerEpoch || this.stopping) return;
       this.purposeStateCache = applyFired(state, it, now);
       savePurposeState(join(dir, 'purpose-state.json'), this.purposeStateCache);
       this.lastSelfSpeakAt = now; // ① 断奶：自己开口了，闲置计时重置
       host.log.info(`鱼脑主动：想说话（need=${it.need} urge=${res.urge.toFixed(2)} 素材=${it.material?.id ?? '-'}）`);
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       host.log.warn(`鱼脑主动决策失败：${(err as Error).message}`);
       try {
         if (this.purposeStateCache) savePurposeState(join(dir, 'purpose-state.json'), applySkipped(this.purposeStateCache, now));
@@ -2360,6 +2596,7 @@ export class FishToolsWorld implements World {
    * 行格式跟其它归档一致（`- 〔场子〕 HH:MM:SS **昵称**：正文`），extract 能正常吃。
    */
   private async appendGameLedger(dir: string, e: EventEnvelope): Promise<boolean> {
+    const epoch = this.timerEpoch;
     const text = String(e.text ?? '');
     const cut = text.indexOf('{');
     if (cut < 0) return false;
@@ -2409,14 +2646,17 @@ export class FishToolsWorld implements World {
       const dayDir = join(dir, day);
       const file = join(dayDir, '牌局账.md');
       await mkdir(dayDir, { recursive: true });
+      if (epoch !== this.timerEpoch) return false;
       if (!existsSync(file)) {
         await appendFile(
           file,
           `# 牌局账 ${day}\n\n> 星邮狼人杀：一局一行，只记「我是谁 / 还活着吗 / 谁赢了」。自动写，不用手动补。\n\n`,
           'utf8',
         );
+        if (epoch !== this.timerEpoch) return false;
       }
       const wrote = await this.appendArchiveOnce(file, line);
+      if (epoch !== this.timerEpoch) return false;
       if (wrote) this.gameLedgerState.set(gameId, sig);
       return wrote;
     } catch {
@@ -2425,22 +2665,29 @@ export class FishToolsWorld implements World {
   }
 
   private async appendArchiveOnce(file: string, line: string): Promise<boolean> {
+    const epoch = this.timerEpoch;
     const key = line.trim();
     if (!key) return false;
     const set = this.archiveLinesOf(file);
     if (set.has(key)) return false;
     await appendFile(file, line, 'utf8');
+    if (epoch !== this.timerEpoch) {
+      this.archiveLineIndex.delete(file); // The accepted write may already be durable.
+      return false;
+    }
     set.add(key);
     return true;
   }
 
   /** 当天时间线索引：只记 时刻 + 场子 + 谁 + 正文前 15 字（不复制全文）。 */
   private async appendTimeline(dir: string, day: string, ts: string, scene: string, who: string, body: string): Promise<void> {
+    const epoch = this.timerEpoch;
     try {
       const t = String(ts || '').slice(11, 19);
       const head = String(body || '').replace(/\s+/g, ' ').slice(0, 15);
       await this.appendArchiveOnce(join(dir, day, '时间线.md'), `- ${t} 〔${scene}〕 **${who}**：${head}
 `);
+      if (epoch !== this.timerEpoch) return;
     } catch {
       /* 索引失败不影响正本 */
     }
@@ -2463,6 +2710,7 @@ export class FishToolsWorld implements World {
    */
   /** 2026-11-02 主人要求：启机补录要复用同一段归档逻辑，所以从 archiveTick 里抽出来。 */
   private async archiveQqSent(dir: string, e: EventEnvelope): Promise<boolean> {
+    const epoch = this.timerEpoch;
     {
         try {
           const info = JSON.parse(String(e.text ?? '{}')) as { address?: unknown; text?: unknown };
@@ -2477,11 +2725,15 @@ export class FishToolsWorld implements World {
             const sentTag = addr.startsWith('private:') ? this.peerTagOf(addr, dir) : `〔${sentChat}〕 `;
             const sentLine = `- ${sentTag}${String(e.ts ?? '').slice(11, 19)} **${SELF_NAME()}**：${oneLine(body)}${sentMark}\n`;
             await mkdir(join(dir, sentDay), { recursive: true });
+            if (epoch !== this.timerEpoch) return false;
             await this.appendArchiveOnce(join(dir, sentDay, `${sentChat}.md`), sentLine);
+            if (epoch !== this.timerEpoch) return false;
             await this.appendTimeline(dir, sentDay, String(e.ts ?? ''), sentChat, SELF_NAME(), body);
+            if (epoch !== this.timerEpoch) return false;
             return true;
           }
         } catch (err) {
+          if (epoch !== this.timerEpoch) return false;
           this.host?.log?.warn?.(`[归档] qq.sent 补写失败：${(err as Error).message}`);
         }
     }
@@ -2493,6 +2745,7 @@ export class FishToolsWorld implements World {
    * 只补 qq.sent（今晚 20:04 丢的就是这类），按「正文已在该 md 里」做幂等去重。
    */
   private async replayMissed(): Promise<number> {
+    const epoch = this.timerEpoch;
     try {
       const host = this.host;
       const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
@@ -2534,6 +2787,7 @@ export class FishToolsWorld implements World {
           const target = join(dayDir, sentChat + '.md');
           if (existsSync(target) && readFileSync(target, 'utf8').includes(body.slice(0, 40))) continue;
           if (await this.archiveQqSent(dir, e)) n += 1;
+          if (epoch !== this.timerEpoch) return 0;
         }
       }
       if (n) host.log.warn(`[归档] 启机补录 ${n} 条（md 最后一行 ${cutoff} 之后丢失的外发事件）`);
@@ -2608,6 +2862,7 @@ export class FishToolsWorld implements World {
   private archiveBusy = false;
 
   private async archiveTick(): Promise<void> {
+    if (this.integratedMemory()) return;
     if (this.archiveBusy) {
       this.host?.log?.debug?.('[归档] 上一轮还没跑完，本轮跳过（不并发写）');
       return;
@@ -2621,6 +2876,8 @@ export class FishToolsWorld implements World {
   }
 
   private async archiveTickInner(): Promise<void> {
+    if (this.integratedMemory()) return;
+    const epoch = this.timerEpoch;
     const host = this.host;
     if (!host) return;
     if (this.opts.cfg.memory?.enabled === false) return;
@@ -2629,15 +2886,19 @@ export class FishToolsWorld implements World {
 
     // 鱼脑 ①：主动找我 —— 每 20 分钟评估一次（内部自己节流，失败不影响归档）
     try {
-      await this.purposeTick();
+      if (!this.stopping) await this.purposeTick();
+      if (epoch !== this.timerEpoch) return;
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       host.log.warn(`鱼脑主动 tick 异常：${(err as Error).message}`);
     }
 
     // 鱼脑 ①：给 humanlike 的 life.reach 补素材（它只触发，不提供「说什么」）
     try {
-      await this.reachMaterialTick();
+      if (!this.stopping) await this.reachMaterialTick();
+      if (epoch !== this.timerEpoch) return;
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       host.log.warn(`鱼脑素材 tick 异常：${(err as Error).message}`);
     }
 
@@ -2645,6 +2906,7 @@ export class FishToolsWorld implements World {
     try {
       this.shadowPlay();
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       host.log.warn(`⑩ shadow tick 异常：${(err as Error).message}`);
     }
 
@@ -2672,6 +2934,7 @@ export class FishToolsWorld implements World {
         }
         if (done.added > 0) host.log.info(`鱼脑媒体：新增 ${done.added} 次观看（累计 ${done.total}）`);
       } catch (err) {
+        if (epoch !== this.timerEpoch) return;
         host.log.warn(`鱼脑媒体同步失败：${(err as Error).message}`);
       }
     }
@@ -2692,10 +2955,25 @@ export class FishToolsWorld implements World {
       if (latest <= this.archiveCursor) return;
       events = host.store.range({ fromCursor: this.archiveCursor + 1, limit: 800 }) ?? [];
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       host.log.warn(`归档读事件失败：${(err as Error).message}`);
       return;
     }
-    if (!events.length) return;
+    if (!events.length) {
+      for (const feastDay of [feastDateNow(), feastDatePrevious()]) {
+        try {
+          const view = readFeastDay(dir, feastDay);
+          const summary = feastSummaryText(view);
+          if ((view.confirmed.length || view.simulated.length) && (!view.summaryWritten || view.summaryText !== summary)) {
+            settleFeastDay(dir, feastDay);
+          }
+        } catch (err) {
+          if (epoch !== this.timerEpoch) return;
+          host.log.debug?.(`食时日账补偿失败（不影响归档）：${(err as Error).message}`);
+        }
+      }
+      return;
+    }
 
     // 鱼脑 ①：humanlike 触发 `life.reach` 时，它只说「想找 XX 说话」，不给素材。
     // 我们在这里补一条「最近有什么可以跟她说的」，让它真有话可讲。
@@ -2726,8 +3004,20 @@ export class FishToolsWorld implements World {
     const handoffLines: string[] = [];
     /** 经历层本批次：动作 / 被戳 / 看视频 / 牌局，循环里收集、循环后一次落盘。 */
     const expBatch: Array<Omit<ExperienceRecord, 'id'>> = [];
+    const feastDays = new Set<string>();
     for (const e of events) {
       const cur = Number(e.cursor) || 0;
+      // 食时 internal 事件不会进入 entries/普通召回，但 life.moment 可作为当前模拟上下文。
+      if (e.type === 'feast.life.moment') {
+        try {
+          recordFeastMoment(dir, e as unknown as Record<string, unknown>);
+          const d = feastDateOf(e.ts);
+          if (d) feastDays.add(d);
+        } catch (err) {
+          if (epoch !== this.timerEpoch) return;
+          host.log.debug?.(`食时模拟时段写入失败（不影响归档）：${(err as Error).message}`);
+        }
+      }
       // 能走到这一条 ⇒ 上一条已经完整处理（失败会 break）→ 先记上一条为水位
       lastOkCursor = prevProcessedCursor;
       prevProcessedCursor = cur;
@@ -2742,7 +3032,9 @@ export class FishToolsWorld implements World {
       if (e.type === 'starpost.game_view' || e.type === 'starpost.game_closed') {
         try {
           if (await this.appendGameLedger(dir, e)) gameLedgerLines += 1;
+          if (epoch !== this.timerEpoch) return;
         } catch (err) {
+          if (epoch !== this.timerEpoch) return;
           host.log.warn(`牌局账写入失败：${(err as Error).message}`);
         }
       }
@@ -2770,9 +3062,13 @@ export class FishToolsWorld implements World {
         const petLine = `- 〔桌宠〕 ${String(e.ts ?? '').slice(11, 19)} **${petEv.speaker}**：${oneLine(petEv.body)}${petMark}\n`;
         try {
           await mkdir(join(dir, petDay), { recursive: true });
+          if (epoch !== this.timerEpoch) return;
           await this.appendArchiveOnce(join(dir, petDay, '桌宠-local.md'), petLine);
+          if (epoch !== this.timerEpoch) return;
           await this.appendTimeline(dir, petDay, String(e.ts ?? ''), '桌宠', String(petEv.speaker ?? SELF_NAME()), petEv.body);
+          if (epoch !== this.timerEpoch) return;
         } catch (err) {
+          if (epoch !== this.timerEpoch) return;
           host.log.warn(`桌宠归档写入失败：${(err as Error).message}`);
           break;
         }
@@ -2800,7 +3096,9 @@ export class FishToolsWorld implements World {
        * 让它走正常 extract 入库（这样 fish_memory 查得回、src 里也标得清是她自己）。
        */
       if (e.type === 'qq.sent') {
-        try { if (await this.archiveQqSent(dir, e)) selfArchived += 1; } catch (err) { host.log.warn(`她自己发言归档失败：${(err as Error).message}`); }
+        try { if (await this.archiveQqSent(dir, e)) selfArchived += 1; } catch (err) {
+          if (epoch !== this.timerEpoch) return; host.log.warn(`她自己发言归档失败：${(err as Error).message}`); }
+        if (epoch !== this.timerEpoch) return;
         continue;
       }
 
@@ -2828,17 +3126,33 @@ export class FishToolsWorld implements World {
           const c = Number(e.cursor) || 0;
           const attempts = (this.archiveRetry.get(c) ?? 0) + 1;
           this.archiveRetry.set(c, attempts);
-          if (attempts <= 5) {
-            retryCursor = c; // 停在这条之前 → 下一轮重试（别把这条静默丢掉）
-            host.log.warn(
-              `[鱼脑·归档] 群名「${parsed.chatName}」在别名表里找不到群号（第 ${attempts}/5 次），` +
-                `这条先不跳过、游标停在这里等重试。原文：${rawText.replace(/\s+/g, ' ').slice(0, 90)}`
-            );
+          /**
+           * 2026-11-10（P0-2）：别名兜不到群号 → 走**隔离台账**，不再"试 5 次后静默跳过"。
+           * 硬规则同解析失败：台账写成功 → 允许跳过（游标继续，别让一条卡死整链）；写失败 → 游标停住重试。
+           */
+          const okAlias = await this.appendParseQuarantine({
+            key: `${String((e as { run?: string }).run ?? '')}:${c}:${hashText(rawText)}`,
+            at: new Date().toISOString(),
+            eventTs: String(e.ts ?? ''),
+            cursor: c,
+            run: String((e as { run?: string }).run ?? ''),
+            type: String(e.type ?? ''),
+            source: String(e.source ?? ''),
+            senderKey: String((e as { senderKey?: string }).senderKey ?? ''),
+            text: rawText.slice(0, 4000),
+            errorKind: 'qq_chat_alias_unresolved',
+            parserVersion: QQ_PARSER_VERSION,
+            attempts,
+            nextAction: 'manual-review:在 memory/.chat-alias.json 补「群名 → group:群号」后重放隔离台账',
+          });
+          if (epoch !== this.timerEpoch) return;
+          if (!okAlias) {
+            retryCursor = c;
             break;
           }
           host.log.warn(
-            `[鱼脑·归档] 群名「${parsed.chatName}」试了 ${attempts} 次仍找不到群号 → 跳过这条（游标继续前进，` +
-              `否则后面所有消息都会被它拖住）。要救回来：在 memory/.chat-alias.json 里加一条「群名 → group:群号」`
+            `[鱼脑·归档] 群名「${parsed.chatName}」在别名表里找不到群号 → 已写入隔离台账，游标继续。` +
+              `救回来的办法：memory/.chat-alias.json 补「群名 → group:群号」后重放隔离台账。原文：${rawText.replace(/\s+/g, ' ').slice(0, 90)}`
           );
           continue;
         }
@@ -2858,12 +3172,39 @@ export class FishToolsWorld implements World {
           const c = Number(e.cursor) || 0;
           const attempts = (this.archiveRetry.get(c) ?? 0) + 1;
           this.archiveRetry.set(c, attempts);
-          if (attempts <= 5) {
+          /**
+           * 2026-11-10（P0-2，主人方案 2.2）：**解析失败必须进隔离台账**。
+           *
+           * 旧行为：停游标重试 5 次 → 第 6 次 continue，游标继续往前 → 这条消息在归档/entries 里
+           * 一个字都不留，事后只能靠翻事件分片才知道丢了什么（11-08 那 31 条就是这么丢的）。
+           * 新规则（硬）：
+           *   · 隔离写入**成功** → 允许跳过这条（游标继续），否则一条坏消息能把整条链卡死；
+           *   · 隔离写入**失败** → 游标停在这条前面（retryCursor），下轮再来 —— 宁可重扫，绝不静默丢。
+           */
+          const okQuarantine = await this.appendParseQuarantine({
+            key: `${String((e as { run?: string }).run ?? '')}:${c}:${hashText(rawText)}`,
+            at: new Date().toISOString(),
+            eventTs: String(e.ts ?? ''),
+            cursor: c,
+            run: String((e as { run?: string }).run ?? ''),
+            type: String(e.type ?? ''),
+            source: String(e.source ?? ''),
+            senderKey: String((e as { senderKey?: string }).senderKey ?? ''),
+            text: rawText.slice(0, 4000),
+            errorKind: 'qq_parse_failed',
+            parserVersion: QQ_PARSER_VERSION,
+            attempts,
+            nextAction: 'manual-review',
+          });
+          if (epoch !== this.timerEpoch) return;
+          if (!okQuarantine) {
             retryCursor = c;
-            host.log.warn(`[鱼脑·归档] 这条 QQ 消息认不出（第 ${attempts}/5 次），游标停在这里重试：${rawText.replace(/\s+/g, ' ').slice(0, 90)}`);
             break;
           }
-          host.log.warn(`[鱼脑·归档] 这条试了 ${attempts} 次仍认不出 → 跳过（游标继续），样例：${rawText.replace(/\s+/g, ' ').slice(0, 90)}`);
+          host.log.warn(
+            `[鱼脑·归档] 这条 QQ 消息认不出（第 ${attempts} 次）→ 已写入隔离台账 qq-parse-quarantine.jsonl，游标继续。` +
+              `样例：${rawText.replace(/\s+/g, ' ').slice(0, 90)}`
+          );
           continue;
         }
         continue;
@@ -2961,7 +3302,9 @@ export class FishToolsWorld implements World {
            */
           try {
             await this.writeStateCard(cardKey);
+            if (epoch !== this.timerEpoch) return;
           } catch (err) {
+            if (epoch !== this.timerEpoch) return;
             this.host?.log.debug?.(`[鱼脑·状态卡] 触发写入失败：${(err as Error).message}`);
           }
         }
@@ -2982,24 +3325,40 @@ export class FishToolsWorld implements World {
       const marker = stickerMarkerOf(clean);
       if (marker) {
         this.recordVisual('sticker', 'picked', { file: marker, chat: parsed.chatAddr || parsed.chatName || '', speaker: '小助手' });
-        // 2026-10-31（主人「鱼脑记这种账」）：真发出去 → sticker-counts.json 记账（pick 只是候选不算发）
+        // 明确选择只记文件与场景；实际 qq_send 发出后才更新发送计数。
         try {
           const cf = stickerCountsFile(dirname(String(cfg.sticker.indexFile || '')));
           const c = loadStickerCounts(cf);
           recordStickerSent(c, marker);
           await saveStickerCounts(cf, c);
+          if (epoch !== this.timerEpoch) return;
+          // 实际发出后递增 uses，供候选展示时排序。
+          try {
+            const idx = await loadIndex(cfg.sticker.indexFile).catch(() => []);
+            if (epoch !== this.timerEpoch) return;
+            if (bumpStickerUses(idx, marker)) {
+              await writeFile(cfg.sticker.indexFile, JSON.stringify(Object.fromEntries(idx.map((e) => [e.hash, e])), null, 1));
+              if (epoch !== this.timerEpoch) return;
+            }
+          } catch {
+            /* 索引回写失败不影响发图 */
+          }
         } catch {
           /* 计数失败不影响发图/归档 */
         }
       }
       try {
         await mkdir(join(dir, day), { recursive: true });
+        if (epoch !== this.timerEpoch) return;
         await this.appendArchiveOnce(file, line);
+        if (epoch !== this.timerEpoch) return;
         await this.appendTimeline(dir, day, String(e.ts ?? ''), sceneChat, String(parsed.personName ?? ''), clean);
+        if (epoch !== this.timerEpoch) return;
         // 2026-10-30（H2）：只留最后 8 行给交接稿用，不额外读盘
         handoffLines.push(line.replace(/\n$/, ''));
         if (handoffLines.length > 8) handoffLines.shift();
       } catch (err) {
+        if (epoch !== this.timerEpoch) return;
         host.log.warn(`归档写入失败：${(err as Error).message}`);
         break;
       }
@@ -3010,10 +3369,23 @@ export class FishToolsWorld implements World {
         const wrote = appendExperiences(dir, expBatch);
         if (wrote > 0) host.log.info(`[鱼脑·经历] 新增 ${wrote} 条`);
       } catch (err) {
+        if (epoch !== this.timerEpoch) return;
         host.log.warn(`经历层写入失败：${(err as Error).message}`);
       }
     }
 
+    // 食时日账结算独立于 entries；只接文件中的高置信 play/state 事实。
+    // moment 可能迟到或根本不在事件库，当前日/前一日按文件事实补偿一次。
+    feastDays.add(feastDateNow());
+    feastDays.add(feastDatePrevious());
+    for (const feastDay of feastDays) {
+      try {
+        const view = readFeastDay(dir, feastDay);
+        const summary = feastSummaryText(view);
+        if ((view.confirmed.length || view.simulated.length) && (!view.summaryWritten || view.summaryText !== summary)) settleFeastDay(dir, feastDay);
+      } catch (err) {
+        if (epoch !== this.timerEpoch) return; host.log.debug?.(`食时日账结算失败（不影响归档）：${(err as Error).message}`); }
+    }
     // 2026-10-29 19:4x 支持案例（「entries.jsonl 一个都没生成，但归档 cursor 在往前走」）：
     // 归档这条链**静默失败**过 —— `parseQqLine` 不认他们的消息格式时，一个 md 都不写、
     // 一个条目都不长，面板只显示 0 条，日志里却什么都没有。现在只要有一条 QQ 事件没认出来就报一次（30 分钟节流）；
@@ -3050,6 +3422,7 @@ export class FishToolsWorld implements World {
             `话术（仅日志）：${silenceHint(st.level).slice(0, 40)}…`
         );
       } catch (err) {
+        if (epoch !== this.timerEpoch) return;
         host.log.warn(`silence shadow 失败（不影响归档）：${(err as Error).message}`);
       }
     }
@@ -3057,7 +3430,9 @@ export class FishToolsWorld implements World {
     // 归档之后立刻抽命题进 entries.jsonl —— 「说一句话就长一条记忆」，不等夜里批量重建。
     try {
       await this.ingestNewArchive();
+      if (epoch !== this.timerEpoch) return;
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       host.log.warn(`记忆抽取失败：${(err as Error).message}`);
     }
 
@@ -3065,7 +3440,9 @@ export class FishToolsWorld implements World {
     // 零模型调用（纯模板）；失败只 debug，绝不影响归档主链路。
     try {
       await this.autoHandoffTick(handoffLines);
+      if (epoch !== this.timerEpoch) return;
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       host.log.debug?.(`自动交接稿写入失败（不影响归档）：${(err as Error).message}`);
     }
 
@@ -3087,6 +3464,7 @@ export class FishToolsWorld implements World {
       this.archiveCursor = lastOkCursor;
       try {
         await writeFile(this.archiveStateFile(), JSON.stringify({ cursor: this.archiveCursor }), 'utf8');
+        if (epoch !== this.timerEpoch) return;
       } catch {
         /* 记不下就下次重扫，最多重复几行 */
       }
@@ -3097,6 +3475,7 @@ export class FishToolsWorld implements World {
         saveChatAlias(dir, this.chatAlias);
         this.chatAliasDirty = false;
       } catch (err) {
+        if (epoch !== this.timerEpoch) return;
         host.log.warn(`会话别名表写入失败：${(err as Error).message}`);
       }
     }
@@ -3149,16 +3528,12 @@ export class FishToolsWorld implements World {
   private seenRemind: { day: string; count: number } = { day: '', count: 0 };
   /** 2026-10-30（L-1）：上次翻冷库的时间（自动回想那条走 10 分钟节流） */
   private lastColdLookupAt = 0;
+  private readonly coldRecallCache = new Map<string, { at: number; hits: Hit[] }>();
   /**
    * 2026-10-30（面板 ②）**本次运行的真实计数**：冷库翻了几次、注入多少字。
    * 面板上会标明「本次运行」，因为它们不落盘（重启归零）—— 宁可说清楚，也不编一个总数。
    */
   private runCounters = { coldLookups: 0, injectChars: 0, archiveLines: 0 };
-  /**
-   * 2026-10-30（红线 2）：`recall()` 收尾时把**已经过完闸门/会话过滤/去重**的 hits 留一份，
-   * 给 `fish_memory(action="recall")` 复用 —— 这样它不必自己 loadEntries + 检索，也就不会绕过隐私闸。
-   */
-  private lastRecallHits: Hit[] = [];
   /** 2026-10-30（串区应急）：发送拦截次数 / 工具调用里"to 丢失"的检出次数 */
   private sendBlocked = 0;
   private dirtyCallSeen: { at: number; count: number } | null = null;
@@ -3231,6 +3606,7 @@ export class FishToolsWorld implements World {
 
   /** 交接重认的总开关（关掉后既不写也不读）。 */
   private handoffEnabled(): boolean {
+    if (this.integratedMemory()) return false;
     if (this.opts.cfg.enabled === false) return false;
     // 2026-10-30：config.ts 已补 `memory.handoffRehydrate` 的 schema，这里直接读类型化路径（不再 cast）
     return this.opts.cfg.memory?.handoffRehydrate?.enabled !== false;
@@ -3491,6 +3867,7 @@ export class FishToolsWorld implements World {
    * 手动稿（不带 `-auto`）一律不碰 —— 只清理自己写的自动稿。
    */
   private async writeHandoffDraft(recentLines: string[], trigger: string): Promise<void> {
+    const epoch = this.timerEpoch;
     const hd = this.handoffsDirPath();
     if (!hd) return;
     /**
@@ -3515,13 +3892,16 @@ export class FishToolsWorld implements World {
     }
     const file = join(hd, `${this.handoffStamp()}-auto.md`);
     await mkdir(hd, { recursive: true });
+    if (epoch !== this.timerEpoch) return;
     await writeFile(file, text, 'utf8');
+    if (epoch !== this.timerEpoch) return;
     // 只保留最近两版自动稿（更早的自动稿删掉；手动稿不匹配这个正则，碰不到）
     try {
       const autos = (await readdir(hd))
         .filter((f) => /^\d{8}-\d{4}-auto\.md$/.test(f))
         .sort()
         .reverse();
+      if (epoch !== this.timerEpoch) return;
       for (const old of autos.slice(12)) {
         try {
           unlinkSync(join(hd, old));
@@ -3532,6 +3912,7 @@ export class FishToolsWorld implements World {
     } catch {
       /* 目录读不出来就算了 */
     }
+    if (epoch !== this.timerEpoch) return;
     const st = this.loadHandoffState();
     st.lastAutoWriteAt = Date.now();
     this.saveHandoffState();
@@ -3544,6 +3925,7 @@ export class FishToolsWorld implements World {
    *   · 检测到「会话空档」（20 分钟没人说话）时也写一次（同一个空档只写一次）。
    */
   private async autoHandoffTick(recentLines: string[]): Promise<void> {
+    const epoch = this.timerEpoch;
     if (!this.handoffEnabled()) return;
     const st = this.loadHandoffState();
     const now = Date.now();
@@ -3557,9 +3939,11 @@ export class FishToolsWorld implements World {
       if (!(idle && now - this.lastHandoffGapWriteAt > gapMs)) return;
       this.lastHandoffGapWriteAt = now;
       await this.writeHandoffDraft(recentLines, '会话空档');
+      if (epoch !== this.timerEpoch) return;
       return;
     }
     await this.writeHandoffDraft(recentLines, lastWrite ? '定时滚动' : '首次生成');
+    if (epoch !== this.timerEpoch) return;
   }
 
   /** 找最近一份 ≤24h 的自动交接稿（找不到返回 null）。 */
@@ -3637,9 +4021,36 @@ export class FishToolsWorld implements World {
     if (!c) return false;
     try {
       const key = scopeKeyOf(c, this.chatAlias ?? undefined);
-      if (key === 'pet') return true;
-      const owner = this.ownerQq();
-      return !!owner && key === `p${owner}`;
+      return this.isOwnerSideKey(key);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 2026-11-10（89dd 评估 §7.3 ②）：判据抽出来一份，给「手上只有 scopeKey」的地方用。
+   * 口径不变：桌宠（pet）或主人私聊（p<ownerQq>）。
+   */
+  private isOwnerSideKey(key: string): boolean {
+    const k = String(key ?? '').trim();
+    if (!k) return false;
+    if (k === 'pet') return true;
+    const owner = this.ownerQq();
+    return !!owner && k === `p${owner}`;
+  }
+
+  /**
+   * 2026-11-10（89dd 评估 §7.3 ②）：**当前这轮在谁的场子里** —— 桌宠/主人私聊才算主人这一侧。
+   *
+   * 为什么不用 currentScopeKey() 自己判：它是「最新场子」的近似（liveConvs 20 分钟 / recentPeople
+   * 30 分钟），本来就拿不准，所以这里再加一条 —— **空 key 一律当「不是主人这一侧」**（fail-closed），
+   * 宁可少推一次提醒，也不把她的浏览痕迹推到群里。
+   */
+  private currentIsOwnerSide(): boolean {
+    try {
+      const key = this.currentScopeKey();
+      if (!key) return false;
+      return this.isOwnerSideKey(key);
     } catch {
       return false;
     }
@@ -3700,10 +4111,35 @@ export class FishToolsWorld implements World {
   }
 
   /**
+   * 最近 windowMs 内有没有 Core 写的原生交接笔记：`handoffs/` 下不带 `-auto` 的 `.md`，
+   * 文件名是 ISO 时间戳（2026-11-09T12-34-24Z.md）。读目录失败就当没有。
+   */
+  private nativeHandoffRecent(windowMs: number): boolean {
+    try {
+      const now = Date.now();
+      for (const name of readdirSync(this.handoffsDirPath())) {
+        if (!name.endsWith('.md') || name.endsWith('-auto.md')) continue;
+        const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})Z\.md$/.exec(name);
+        if (!m) continue;
+        const t = Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`);
+        const age = now - t;
+        if (Number.isFinite(t) && age >= 0 && age < windowMs) return true;
+      }
+    } catch {
+      /* 目录不在就当没有 */
+    }
+    return false;
+  }
+
+  /**
    * 醒来重认：距上次 >30 分钟 + 有 ≤24h 的自动交接 → **注入一次**（≤900 字），记 `lastRehydrated`。
    * 只注入一次；不写 entries、不走 rerank、不计入 recall 预算（只是 pushEvent 一条内部事件）。
+   * 2026-11-10（S2 去重）：Core 原生交接刚发生 10 分钟内，醒来句 + 状态页已经把这同一份东西送到，
+   * 这里不再重灌一遍（省 308 token），只记时间。
    */
   private async maybeRehydrateHandoff(): Promise<void> {
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     if (!this.handoffEnabled()) return;
     const host = this.host;
     if (!host) return;
@@ -3712,7 +4148,15 @@ export class FishToolsWorld implements World {
     const lastMs = last ? Date.parse(last) : 0;
     const now = Date.now();
     if (lastMs && now - lastMs < 30 * 60 * 1000) return; // 30 分钟内已经重认过，别重复灌
+    const nativeWindowMs = 10 * 60 * 1000;
+    if (this.nativeHandoffRecent(nativeWindowMs)) {
+      st.lastRehydrated = new Date().toISOString();
+      this.saveHandoffState();
+      host.log.info(`[鱼脑·交接] ${Math.round(nativeWindowMs / 60000)} 分钟内有过原生交接，醒来重认跳过`);
+      return;
+    }
     const hd = await this.latestAutoHandoff();
+    if (epoch !== this.timerEpoch || this.stopping) return;
     if (!hd) return;
 
     // 三段摘要：每段最多 2 条，整段 ≤600 字
@@ -3789,6 +4233,7 @@ export class FishToolsWorld implements World {
       if (pastRef && anchors.length) {
         try {
           const cold = await this.coldAnchorHits(anchors);
+          if (epoch !== this.timerEpoch || this.stopping) return;
           for (const e of cold) {
             if (found.length >= 5) break;
             const chat = String(e.src?.chat || '');
@@ -3804,6 +4249,7 @@ export class FishToolsWorld implements World {
             }
           }
         } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
           this.host?.log.debug?.(`冷库补捞失败（不影响注入）：${(err as Error).message}`);
         }
       }
@@ -3821,6 +4267,7 @@ export class FishToolsWorld implements World {
       + (found.length ? `· 可能对得上号的旧记忆：${NL}${found.join(NL)}` : '· （没找到能对上的旧记忆，按上面三段继续）');
     if (text.length > 900) text = `${text.slice(0, 897)}…`;
 
+    if (epoch !== this.timerEpoch || this.stopping) return;
     try {
       await host.pushEvent({
         type: 'fishtools.handoff.rehydrate',
@@ -3831,10 +4278,12 @@ export class FishToolsWorld implements World {
         contextDelivery: 'deliver',
         text,
       });
+      if (epoch !== this.timerEpoch || this.stopping) return;
       st.lastRehydrated = new Date().toISOString();
       this.saveHandoffState();
       host.log.info(`[鱼脑·交接] 醒来重认注入一次（${text.length} 字，来源 ${hd.file}）`);
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       host.log.warn(`交接重认注入失败：${(err as Error).message}`);
     }
   }
@@ -3856,21 +4305,27 @@ export class FishToolsWorld implements World {
   /**
    * 2026-11-03（P2 第二刀）：入库判定用的模型调用。优先走 host.cognition（Coo 自己的认知通道），
    * 没有就直连本地 18999 代理（OpenAI Responses 协议，key 由代理自己补）。
-   * 两路都失败就抛错，由调用方整批放行。
+   * 两路都失败就抛错；**2026-11-06 起由调用方整批暂缓（不再整批放行）**。
+   * `opts.signal` 由 ingestjudge 的超时控制传入（fetch 真能被打断）。
    */
-  private async askJudge(prompt: string): Promise<string> {
+  private async askJudge(prompt: string, opts?: { signal?: AbortSignal }): Promise<string> {
     const cog = this.host?.cognition;
     if (cog) {
       const res = await cog.request({ brief: prompt });
       if (!('error' in res)) return String(res.text ?? '');
-      throw new Error(String(res.error));
+      throw new Error(`cognition: ${String(res.error)}`);
     }
     const res = await fetch('http://127.0.0.1:18999/v1/responses', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: 'deepseek-v4.1-flash', input: prompt, max_output_tokens: 8192 }),
+      signal: opts?.signal,
     });
-    if (!res.ok) throw new Error(`judge http ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`judge http ${res.status}`) as Error & { httpStatus?: number };
+      err.httpStatus = res.status;
+      throw err;
+    }
     const j = (await res.json()) as {
       output_text?: string;
       output?: Array<{ content?: Array<{ text?: string }> }>;
@@ -3881,10 +4336,73 @@ export class FishToolsWorld implements World {
     return parts.join('');
   }
 
+  /** data/fishtools 目录（台账、pending 队列、goals、mind 都在这）。 */
+  private fishtoolsDataDir(): string {
+    return join(String(this.opts.cfg.memory?.dir ?? ''), '..', '..', 'data', 'fishtools');
+  }
+
+  /** 隔离台账已记过的键（懒加载；进程内再查一次就不用读盘）。 */
+  private parseQuarantineSeen: Set<string> | null = null;
+
+  private parseQuarantineFile(): string {
+    return join(this.fishtoolsDataDir(), 'qq-parse-quarantine.jsonl');
+  }
+
+  /**
+   * 2026-11-10（P0-2，主人方案 2.2）：**解析失败必须留底，不许"跳过即消失"**。
+   *
+   * 事故事实：11-08 起 31 条 QQ 私聊认不出，归档链"停游标重试 5 次 → 第 6 次直接 continue"，
+   * 日志里有 WARN，但**没有任何台账**记「这条被我放弃了」——事后只能靠翻 events.jsonl 才知道丢了什么。
+   *
+   * 现在：认不出就把 原文 + 游标 + run + 事件类型 + 失败原因 + 解析器版本 写进
+   * `data/fishtools/qq-parse-quarantine.jsonl`。
+   * 幂等：键 = run:cursor:正文哈希，重复重试不会追加第二行。
+   * 返回值是硬规则：**true = 已可靠留底（允许游标前进）；false = 没写进去（游标必须停住）**。
+   */
+  private async appendParseQuarantine(row: QqParseQuarantineRow): Promise<boolean> {
+    const epoch = this.timerEpoch;
+    const file = this.parseQuarantineFile();
+    if (!this.parseQuarantineSeen) {
+      const seen = new Set<string>();
+      try {
+        for (const line of (await readFile(file, 'utf8')).split(String.fromCharCode(10))) {
+          const t = line.trim();
+          if (!t) continue;
+          try {
+            const r = JSON.parse(t) as { key?: string };
+            if (r && typeof r.key === 'string' && r.key) seen.add(r.key);
+          } catch {
+            /* 坏行跳过：一行读不动不许影响后面的 */
+          }
+        }
+      } catch {
+        /* 文件还不存在 = 空台账 */
+      }
+      if (epoch !== this.timerEpoch) return false;
+      this.parseQuarantineSeen = seen;
+    }
+    if (this.parseQuarantineSeen.has(row.key)) return true;
+    try {
+      await mkdir(dirname(file), { recursive: true });
+      if (epoch !== this.timerEpoch) return false;
+      await appendFile(file, JSON.stringify(row) + String.fromCharCode(10), 'utf8');
+      if (epoch !== this.timerEpoch) {
+        this.parseQuarantineSeen = null;
+        return false;
+      }
+      this.parseQuarantineSeen.add(row.key);
+      return true;
+    } catch (err) {
+      this.host?.log.warn(`[鱼脑·隔离] 解析失败原文写不进台账（游标不推进，下轮重试）：${(err as Error)?.message || err}`);
+      return false;
+    }
+  }
+
   private recordJudgeStats(day: string, rel: string, jr: JudgeResult): void {
     try {
-      const f = join(String(this.opts.cfg.memory?.dir ?? ''), '..', '..', 'data', 'fishtools', 'ingest-judge.jsonl');
+      const f = join(this.fishtoolsDataDir(), 'ingest-judge.jsonl');
       mkdirSync(dirname(f), { recursive: true });
+      // 2026-11-06（P0）：台账轮转与追加共用恢复屏障
       const reasons: Record<string, number> = {};
       // 2026-11-04：台账补 id/行号，不然每次审计只能归因、不能逐条追责
       const rejects: Array<{ id: string; line: number; why: string }> = [];
@@ -3900,7 +4418,7 @@ export class FishToolsWorld implements World {
           });
         }
       }
-      appendFileSync(
+      appendLedgerLine(
         f,
         JSON.stringify({
           at: new Date().toISOString(),
@@ -3911,21 +4429,191 @@ export class FishToolsWorld implements World {
           kept: jr.stats.kept,
           rejected: jr.stats.rejected,
           failed: jr.stats.failed,
+          // 2026-11-06（P0）：失败不再整批放行；这些字段让「失败率 / 原因 / 影响面」都能查
+          deferred: jr.stats.deferred,
+          retried: jr.stats.retried,
+          retrySucceeded: jr.stats.retrySucceeded,
+          errorKinds: jr.stats.errorKinds,
+          errors: jr.errors.slice(0, 5),
           reasons,
           rejects,
         }) + String.fromCharCode(10),
-        'utf8',
+        { maxBytes: 4 * 1024 * 1024 },
       );
+      // 2026-11-11（P0-4）：拒绝结果另记一份「复判台账」，下一轮开始就不会每 5 分钟重判同一批
+      if (rejects.length) {
+        try {
+          appendJudgeRejectRows(
+            join(this.fishtoolsDataDir(), 'judge-rejects.jsonl'),
+            rejects.map((r) => ({
+              id: r.id,
+              line: r.line,
+              why: r.why,
+              file: rel,
+              at: new Date().toISOString(),
+              ver: JUDGE_REJECT_POLICY_VERSION,
+            })),
+          );
+        } catch {
+          /* 复判台账写不进去不影响入库（顶多下一轮再判一次） */
+        }
+      }
     } catch {
       /* 台账写不进去不影响入库 */
     }
   }
 
+  /**
+   * 2026-11-06（P0）：模型闸判不了的批 → 冻结进 pending，等下一轮重判。
+   * 写不进 pending 时只能告警并**不入库**（宁可这轮不入，也不放脏数据）。
+   */
+  private deferJudgeBatches(
+    day: string,
+    rel: string,
+    batches: JudgeDeferredBatch[],
+  ): { ok: boolean; writtenBatches: number; writtenEntries: number; error?: string } {
+    if (!batches.length) return { ok: true, writtenBatches: 0, writtenEntries: 0 };
+    const now = new Date().toISOString();
+    try {
+      const rows: DeferredBatch[] = batches.map((b) => ({
+        at: now,
+        lastAt: now,
+        day,
+        file: rel,
+        attempts: 0,
+        errorKind: String(b.errorKind || 'unknown'),
+        message: String(b.message || '').slice(0, 200),
+        entries: b.entries,
+      }));
+      appendDeferred(pendingJudgeFile(this.fishtoolsDataDir()), rows);
+      const n = batches.reduce((sum, b) => sum + b.entries.length, 0);
+      const kinds = [...new Set(rows.map((r) => r.errorKind))].join('/');
+      this.host?.log.warn(`[鱼脑·模型闸] ${rel}: ${n} 条判不了 → 暂缓入库（errorKind=${kinds}），下一轮重判`);
+      return { ok: true, writtenBatches: rows.length, writtenEntries: n };
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      /**
+       * 2026-11-10（P0-3）：原来这里只打一行 warn 然后"正常返回"，调用方照样把水位推过去 ——
+       * 结果就是：这批条目既没进 entries、也没进 pending，水位一走就再也不会重扫 = 静默丢。
+       * 现在返回 ok:false，调用方据此**不推进水位**。
+       */
+      this.host?.log.warn(`[鱼脑·模型闸] 暂缓队列写入失败（这批不入库，且水位不推进、下轮重试）：${msg}`);
+      return { ok: false, writtenBatches: 0, writtenEntries: 0, error: msg };
+    }
+  }
+
+  /**
+   * 2026-11-06（P0）：重判 pending 队列（每轮入库开头跑一次，最多 50 批/轮）。
+   * 成功 → 补入库；仍失败 → attempts+1；试满 3 次或超过 24h → 进隔离区（保留原文，不静默丢）。
+   */
+  private async retryDeferredJudgements(): Promise<void> {
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
+    const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
+    if (!dir) return;
+    const dataDir = this.fishtoolsDataDir();
+    const file = pendingJudgeFile(dataDir);
+    const pendingRevision = entriesRevision(file);
+    const rows = loadDeferred(file);
+    if (!rows.length) return;
+    const entriesFile = this.entriesFile();
+    const MAX_ATTEMPTS = 3;
+    const MAX_AGE_MS = 24 * 3600 * 1000;
+    const keep: DeferredBatch[] = [];
+    const heldForMaintenance: DeferredBatch[] = [];
+    let added = 0;
+    let rejected = 0;
+    let gaveUp = 0;
+    const nowMs = Date.now();
+    for (const row of rows.slice(0, 50)) {
+      const managed = await maintenanceOwnsArchive(this.host, row.file);
+      if (epoch !== this.timerEpoch || this.stopping) return;
+      if (managed) { heldForMaintenance.push(row); continue; }
+      const age = nowMs - (Date.parse(row.at) || nowMs);
+      if (row.attempts >= MAX_ATTEMPTS || age > MAX_AGE_MS) {
+        try {
+          appendToQuarantine(quarantineJudgeFile(dataDir), [row], row.attempts >= MAX_ATTEMPTS ? 'max-attempts' : 'expired');
+        } catch {
+          /* 隔离写失败 → 留在 pending，下次再试 */
+          keep.push(row);
+          continue;
+        }
+        gaveUp += row.entries.length;
+        continue;
+      }
+      let jr: JudgeResult;
+      try {
+        jr = await judgeEntries(row.entries, (p, o) => this.askJudge(p, o));
+        if (epoch !== this.timerEpoch || this.stopping) return;
+      } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
+        keep.push({
+          ...row,
+          attempts: row.attempts + 1,
+          lastAt: new Date().toISOString(),
+          errorKind: 'judge_exception',
+          message: String((err as Error)?.message || err).slice(0, 200),
+        });
+        continue;
+      }
+      if (jr.kept.length) {
+        try {
+          const res = await this.appendMemoryEntries(entriesFile, jr.kept, { ownerId: this.memoryOwnerId(), batch: 'judge-retry' }, 'judge-retry');
+          if (epoch !== this.timerEpoch || this.stopping) return;
+          added += res.added;
+          if (res.added > 0) {
+            this.memoryCache = null;
+            if ('entries' in res) this.annotateNewEntries(res.entries.slice(-res.added));
+          }
+        } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
+          // 落库失败 → 保持原批，下一轮再来（不能只标 attempts 就丢）
+          if ((err as Error).message === 'WORLD_SOURCE_MANAGED_BY_MAINTENANCE') {
+            heldForMaintenance.push(row);
+            continue;
+          }
+          keep.push({
+            ...row,
+            attempts: row.attempts + 1,
+            lastAt: new Date().toISOString(),
+            errorKind: 'append_failed',
+            message: String((err as Error)?.message || err).slice(0, 200),
+          });
+          continue;
+        }
+      }
+      rejected += jr.stats.rejected;
+      for (const b of jr.deferredBatches) {
+        keep.push({
+          ...row,
+          entries: b.entries,
+          attempts: row.attempts + 1,
+          lastAt: new Date().toISOString(),
+          errorKind: String(b.errorKind || 'unknown'),
+          message: String(b.message || '').slice(0, 200),
+        });
+      }
+    }
+    if (epoch !== this.timerEpoch || this.stopping) return;
+    const rest = rows.slice(50);
+    try {
+      saveDeferred(file, keep.concat(rest,heldForMaintenance), {expectRevision:pendingRevision});
+    } catch {
+      /* 写不回去就下次再来（旧文件还在） */
+    }
+    if (added || gaveUp || keep.length !== Math.min(rows.length, 50)) {
+      this.host?.log.info(
+        `[鱼脑·模型闸] 重判：补入库 ${added} 条，拦 ${rejected} 条，隔离 ${gaveUp} 条，仍待判 ${keep.length + rest.length} 批`,
+      );
+    }
+  }
+
   private recordGateStats(day: string, rel: string, stats: GateStats): void {
     try {
-      const f = join(String(this.opts.cfg.memory?.dir ?? ''), '..', '..', 'data', 'fishtools', 'ingest-gate.jsonl');
+      const f = join(this.fishtoolsDataDir(), 'ingest-gate.jsonl');
       mkdirSync(dirname(f), { recursive: true });
-      appendFileSync(
+      // 2026-11-06（P0）：台账轮转与追加共用恢复屏障
+      appendLedgerLine(
         f,
         JSON.stringify({
           at: new Date().toISOString(),
@@ -3937,7 +4625,7 @@ export class FishToolsWorld implements World {
           reasons: stats.reasons,
           coded: stats.coded,
         }) + String.fromCharCode(10),
-        'utf8',
+        { maxBytes: 4 * 1024 * 1024 },
       );
     } catch {
       /* 记台账失败不影响入库 */
@@ -4003,7 +4691,20 @@ export class FishToolsWorld implements World {
    * 为什么这么做：以前 entries.jsonl 只在手工 import 时写一次，点数是死的 —— 面板自然"没动静"。
    * 做法：每个 md 记住上次抽到第几行（.ingest-state.json），只抽新行；appendEntries 仍做去重。
    */
+  /** 入库防重入壳（2026-11-06：pending 重判也在里面，5 分钟定时器 + 启动补跑可能撞车）。 */
   private async ingestNewArchive(): Promise<void> {
+    if (this.ingestBusy) return;
+    this.ingestBusy = true;
+    try {
+      await this.ingestNewArchiveInner();
+    } finally {
+      this.ingestBusy = false;
+    }
+  }
+
+  private async ingestNewArchiveInner(): Promise<void> {
+    const epoch = this.timerEpoch;
+    if (this.stopping) return;
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
     if (!dir) return;
     // 2026-10-29 19:4x（支持案例）：原来这里写的是 `recall.enabled === false` 就整条返回 ——
@@ -4023,7 +4724,9 @@ export class FishToolsWorld implements World {
       const activeEntries = allEntries.filter((e) => !sunkenKeys.has(String(e.id)));
       this.host?.log.info(`[鱼脑·容量] 活跃 ${activeEntries.filter((e) => !e.invalid).length} 条（下沉 ${sunkenKeys.size} 条不计软线）`);
       const capChk = checkCapacity(activeEntries, this.opts.cfg.memory?.capacity);
-      const { shout } = recordCapacity(dir, capChk);
+      let shout=true;
+      try { ({shout}=recordCapacity(dir,capChk)); }
+      catch(error) {this.host?.log.warn(`[fishtools] 容量状态保存失败，仍执行当前容量闸：${(error as Error).message}`);}
       if (capChk.level === 'hard') {
         if (shout) {
           this.host?.log.warn(
@@ -4038,12 +4741,23 @@ export class FishToolsWorld implements World {
         );
       }
     } catch (err) {
-      this.host?.log.warn(`[fishtools] 容量闸检查失败（照常摄入）：${(err as Error)?.message || err}`);
+      if (epoch !== this.timerEpoch || this.stopping) return;
+      this.host?.log.warn(`[fishtools] 容量闸检查失败（本轮停止摄入）：${(err as Error)?.message || err}`);
+      return;
+    }
+    // 2026-11-06（P0）：先把上一轮模型闸判不了的批重判掉（成功补入库；仍失败留在 pending）。
+    try {
+      await this.retryDeferredJudgements();
+      if (epoch !== this.timerEpoch || this.stopping) return;
+    } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
+      this.host?.log.warn(`[鱼脑·模型闸] 重判 pending 失败（下一轮再试）：${(err as Error)?.message || err}`);
     }
     const stateFile = join(dir, '.ingest-state.json');
     if (!this.ingestState) {
       try {
         this.ingestState = JSON.parse((await readFile(stateFile, 'utf8')) || '{}') as Record<string, number>;
+        if (epoch !== this.timerEpoch || this.stopping) return;
       } catch {
         this.ingestState = {};
       }
@@ -4083,10 +4797,17 @@ export class FishToolsWorld implements World {
     let days: string[] = [];
     try {
       days = (await readdir(dir)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().slice(-3);
+      if (epoch !== this.timerEpoch || this.stopping) return;
     } catch {
       return;
     }
-    const ownerId = '1000000000';
+    /**
+     * P0-1（2026-11-10）：ownerId 统一 —— 写入口只从 `memoryOwnerId()` 取，别再出现第三个字面量。
+     * 历史：这里写死 `'1000000000'`，而生产主人是 1476831728 →
+     * 实测 entries 10,156 条里 10,035 条 ownerId 是这个占位号（见 P0 审计基线）。
+     * 开关关着时行为与改动前逐字节一致。
+     */
+    const ownerId = this.memoryOwnerId();
     /**
      * 2026-10-30 修复（R3b）：**行号错位的补救**。
      *
@@ -4106,7 +4827,9 @@ export class FishToolsWorld implements World {
       this.lastColdPruneAt = Date.now();
       try {
         await this.pruneHotDuplicatesOfCold(dir, entriesFile, cold);
+        if (epoch !== this.timerEpoch || this.stopping) return;
       } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
         this.host?.log.warn(`[鱼脑·入库] 冷库剔重失败（不影响入库）：${(err as Error).message}`);
       }
     }
@@ -4173,18 +4896,30 @@ export class FishToolsWorld implements World {
     } catch {
       /* 数不出来就不闸（不改动原有行为） */
     }
+    /**
+     * 2026-11-11（P0-4）：复判闸。R3b 的「中间插入补救」会一遍遍把已判过、但没入库的
+     * 条目当新内容（实测单条一天判 313 次）。这里读一次复判台账：冷却期内/判满上限的不再送模型，
+     * 版本变了或隔了 24 小时以上仍允许复判（主人要求「还是得考虑复判」）。
+     */
+    const judgeRejects = loadJudgeRejects(join(this.fishtoolsDataDir(), 'judge-rejects.jsonl'));
+    const judgeNow = Date.now();
     for (const day of days) {
       let files: string[] = [];
       try {
         files = (await readdir(join(dir, day))).filter((f) => f.endsWith('.md'));
+        if (epoch !== this.timerEpoch || this.stopping) return;
       } catch {
         continue;
       }
       for (const f of files) {
         const rel = `${day}/${f}`;
+        const managed = await maintenanceOwnsArchive(this.host, rel);
+        if (epoch !== this.timerEpoch || this.stopping) return;
+        if (managed) continue;
         let content = '';
         try {
           content = await readFile(join(dir, day, f), 'utf8');
+          if (epoch !== this.timerEpoch || this.stopping) return;
         } catch {
           continue;
         }
@@ -4198,10 +4933,21 @@ export class FishToolsWorld implements World {
         const seen = needMigrate ? Math.max(Number(state[rel] ?? 0), maxIngestedByFile?.get(rel) ?? 0) : Number(state[rel] ?? 0);
         if (absLines <= seen) continue;
         const chat = f.replace(/\.md$/, '');
+        /**
+         * 2026-11-10（P0-3）：**水位闸**。这一轮只要有"写不进去的台账"（暂缓队列），
+         * 就不许推进这个文件的水位 —— 水位一推进，下轮不再抽这几行，条目的去向就说不清了。
+         */
+        let holdWatermark = false;
         const raw = extractEntries(content, { date: day, chat, file: rel, ownerId }) as Parameters<typeof appendEntries>[1];
         const fresh = raw.filter((e) => {
           const line = Number((e as { src?: { line?: number } }).src?.line ?? 0);
           if (line > seen) return true;
+          /**
+           * 2026-11-10→11（P0-4）：这一行水位之下、但正文不在库里，通常是「已判过但被拒」。
+           * 复判闸说不该判 → 直接跳过，既不重复烧模型也不丢内容（原文还在 md 里）。
+           */
+          const rejudgeId = String((e as { id?: string }).id || '');
+          if (rejudgeId && !shouldRejudge(judgeRejects.get(rejudgeId), judgeNow)) return false;
           /**
            * 2026-10-30 修复（R3b）：**中间插入**时新内容会落在水位之下（行号比水位小）。
            * 只靠 `line > seen` 永远看不见它 —— 这里补一条：正文不在库里也算新内容。
@@ -4282,7 +5028,9 @@ export class FishToolsWorld implements World {
           /**
            * 2026-11-03（P2 两刀）：入库闸 + 模型闸。
            * 原来无脑入库（14,039 条里被召回过的只有 66 条 = 0.5%）。本地规则拦工具回执/噪音/极短/重复，
-           * 同时挂码；长句且不像工具回执的本地直放，其余送模型判。闸里出错一律整批放行，绝不卡住入库。
+           * 同时挂码；长句且不像工具回执的本地直放，其余送模型判。
+           * 2026-11-06（P0 止血）：**模型闸失败不再整批放行** —— 判不了的批冻结进 pending，
+           * 下一轮重判；闸本身抛异常也一样暂缓。否则失败率 71% 的当天，大部分条目等于没判就进库。
            */
           let gated = dedup;
           try {
@@ -4295,28 +5043,55 @@ export class FishToolsWorld implements World {
               );
             }
           } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
             this.host?.log.warn(`[鱼脑·入库闸] 失败，整批放行：${(err as Error).message}`);
           }
           try {
-            const jr = await judgeEntries(gated, (p) => this.askJudge(p));
-            if (jr.stats.rejected > 0 || jr.stats.failed > 0) {
+            const jr = await judgeEntries(gated, (p, o) => this.askJudge(p, o));
+            if (epoch !== this.timerEpoch || this.stopping) return;
+            if (jr.stats.rejected > 0 || jr.stats.failed > 0 || jr.stats.deferred > 0) {
+              const kinds = Object.entries(jr.stats.errorKinds).map(([k, v]) => `${k}×${v}`).join('/');
               this.host?.log.info(
                 `[鱼脑·模型闸] ${rel}: 送 ${jr.stats.sent} 条（本地直放 ${jr.stats.autoPassed}）` +
-                ` → 留 ${jr.kept.length}（拦 ${jr.stats.rejected}），失败批 ${jr.stats.failed}`,
+                ` → 留 ${jr.kept.length}（拦 ${jr.stats.rejected}），失败批 ${jr.stats.failed}，暂缓 ${jr.stats.deferred} 条` +
+                (kinds ? `（${kinds}；重试 ${jr.stats.retried} 次、重试成功 ${jr.stats.retrySucceeded} 批）` : ''),
               );
             }
             this.recordJudgeStats(day, rel, jr);
             gated = jr.kept;
+            if (jr.deferredBatches.length) {
+              const dq = this.deferJudgeBatches(day, rel, jr.deferredBatches);
+              if (!dq.ok) holdWatermark = true;
+            }
           } catch (err) {
-            this.host?.log.warn(`[鱼脑·模型闸] 失败，整批放行：${(err as Error).message}`);
+      if (epoch !== this.timerEpoch || this.stopping) return;
+            // 2026-11-06（P0）：模型闸自身异常 → 整批暂缓（不再整批放行）
+            this.host?.log.warn(`[鱼脑·模型闸] 异常，整批暂缓（不入库）：${(err as Error).message}`);
+            const dq = this.deferJudgeBatches(day, rel, [
+              { entries: gated, errorKind: 'judge_exception', message: String((err as Error)?.message || err) },
+            ]);
+            if (!dq.ok) holdWatermark = true;
+            gated = [];
           }
           if (!gated.length) {
             // 整批被拦干净：水位照样推进，否则下一轮还会把同一批重抽一遍
+            // 2026-11-10（P0-3）：但"判不了 → 暂缓队列写失败"时不能推进，否则这批条目两头都没有。
+            if (holdWatermark) {
+              this.host?.log.warn(`[鱼脑·入库] ${rel}: 暂缓队列写失败，水位停在第 ${seen} 行不推进（下轮重试）`);
+              continue;
+            }
             state[rel] = Math.max(seen, consumedLines);
             dirty = true;
             continue;
           }
-          const res = appendEntries(entriesFile, gated, { ownerId, batch: `ingest-${day}` });
+          let res;
+          try {
+            res = await this.appendMemoryEntries(entriesFile, gated, { ownerId, batch: `ingest-${day}` }, 'archive-ingest');
+          } catch (error) {
+            if ((error as Error).message === 'WORLD_SOURCE_MANAGED_BY_MAINTENANCE') continue;
+            throw error;
+          }
+          if (epoch !== this.timerEpoch || this.stopping) return;
           totalAdded += res.added - res.merged;
           if (res.scrubbed > 0) {
             scrubbedTotal += res.scrubbed;
@@ -4324,7 +5099,7 @@ export class FishToolsWorld implements World {
           }
           // 2026-11-04（主人）：别名不许靠她事后补 —— 入库这一刀就挂上
           try {
-            this.autoAliasForNew(res);
+            if ('entries' in res) this.autoAliasForNew(res);
           } catch (e) {
             this.host?.log.warn(`[鱼脑·别名] 入库自动挂别名失败（不影响入库）：${(e as Error).message}`);
           }
@@ -4334,10 +5109,9 @@ export class FishToolsWorld implements World {
           this.memoryCache = null;
           // 摄入时顺带算向量（向量当源数据存，一次性算好 → 覆盖率钉在 100%）+ 补证据/情绪（sidecar 增量）
           if (res.added > 0) {
-            const fresh = res.entries.slice(-res.added);
             // 2026-11-04：向量链路已按主人令删除（embedNewEntries 不存在了），
             // 只留证据/情绪 sidecar，否则这批新条目会整批抛错、一条都落不了库。
-            this.annotateNewEntries(fresh);
+            if ('entries' in res) this.annotateNewEntries(res.entries.slice(-res.added));
             // ②心光感知刚发生的事：新对话入库（带情绪）→ 失效心光缓存，下一轮前缀立即重算
             this.moodCache = null;
           }
@@ -4345,6 +5119,10 @@ export class FishToolsWorld implements World {
         // 2026-10-30 修复（R3）：水位 = 本文件抽出过的**最大绝对行号**（没抽出任何东西就保持旧水位，
         // 否则会把整段行号跳过 —— 那正是"新内容被静默丢掉"的另一种形态）。
         const maxLine = raw.reduce((m, e) => Math.max(m, Number((e as { src?: { line?: number } }).src?.line ?? 0)), seen);
+        if (holdWatermark) {
+          this.host?.log.warn(`[鱼脑·入库] ${rel}: 有台账写失败（暂缓队列），水位停在第 ${seen} 行不推进，下轮重扫`);
+          continue;
+        }
         state[rel] = Math.max(maxLine, consumedLines);
         if (consumedLines > maxLine) {
           this.host?.log.info(
@@ -4371,7 +5149,8 @@ export class FishToolsWorld implements World {
       const seenFrom = Math.max(0, Number(state['_seenRows'] ?? 0) || 0);
       const seenPlan = entriesFromSeen(dir, { fromRow: seenFrom, batch: 'seen-ingest' });
       if (seenPlan.entries.length) {
-        const seenRes = appendEntries(entriesFile, seenPlan.entries, { ownerId, batch: 'seen-ingest' });
+        const seenRes = await this.appendMemoryEntries(entriesFile, seenPlan.entries, { ownerId, batch: 'seen-ingest' }, 'seen-ingest');
+        if (epoch !== this.timerEpoch || this.stopping) return;
         totalAdded += seenRes.added - seenRes.merged;
         if (seenRes.scrubbed > 0) {
           scrubbedTotal += seenRes.scrubbed;
@@ -4379,8 +5158,7 @@ export class FishToolsWorld implements World {
         }
         if (seenRes.added > 0) {
           this.memoryCache = null; // 新命题进来 → 检索缓存作废
-          const freshSeen = seenRes.entries.slice(-seenRes.added);
-          this.annotateNewEntries(freshSeen);
+          if ('entries' in seenRes) this.annotateNewEntries(seenRes.entries.slice(-seenRes.added));
         }
         this.host?.log.info(
           `[fishtools] 见闻入库：${seenPlan.entries.length} 条待入（+${seenRes.added}／去重 ${seenRes.merged}）`
@@ -4391,6 +5169,7 @@ export class FishToolsWorld implements World {
         dirty = true;
       }
     } catch (err) {
+      if (epoch !== this.timerEpoch || this.stopping) return;
       this.host?.log.warn(`[fishtools] 见闻入库失败（下次重试，不吞）：${(err as Error)?.message || err}`);
     }
     if (needMigrate) {
@@ -4400,6 +5179,7 @@ export class FishToolsWorld implements World {
     if (dirty) {
       try {
         await writeFile(stateFile, JSON.stringify(state), 'utf8');
+        if (epoch !== this.timerEpoch || this.stopping) return;
       } catch {
         // 写不下就下次重抽，靠 appendEntries 去重兜底
       }
@@ -4506,17 +5286,17 @@ export class FishToolsWorld implements World {
     if (cfg.enabled !== false && cfg.sticker?.enabled !== false) {
       list.push({
         name: 'fish_sticker',
-        description: '表情：pick 挑；stats 看库存；tag 改标注；view 看图；keep 收图 | 发时必须写 [表情包:文件名]；冷却中别发',
+        description: '表情：candidates 查看真实候选；select 明确选择文件；stats 看库存；tag 改标注；view 看图；keep 收图 | 不自动选图；选择后用 qq_send 发送',
         tags: ['qq', 'sticker', 'write'],
         parameters: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['pick', 'stats', 'tag', 'view', 'keep'], description: 'pick=挑一张；stats=看库存；tag=改标注；view=看某张；keep=收图入库' },
-            mood: { type: 'string', description: '想要的情绪/场景，如 笑、无语、生气、委屈、惊、可爱、赞、骂' },
-            purpose: { type: 'string', description: '可选：这次配图是干嘛（吐槽 / 逮梗 / 道晚安 / 被夸），用于按场景计数' },
+            action: { type: 'string', enum: ['candidates', 'select', 'stats', 'tag', 'view', 'keep'], description: 'candidates=按情绪或场景展示可用候选，供你结合语境参考，不替你选图；select=由你明确选择文件，校验后返回发送标记；stats=看库存；tag=改标注；view=看某张；keep=收图入库' },
+            mood: { type: 'string', description: 'action=candidates 时的情绪/场景关键词，如 笑、无语、生气、委屈、惊、可爱、赞、骂、吐槽' },
+            purpose: { type: 'string', description: '可选：action=select 时记录这次配图场景（如吐槽、逮梗、道晚安、被夸）' },
             to: { type: 'string', description: '会话地址（group:<群号> / private:<QQ号>），用于冷却判断；可省略' },
             query: { type: 'string', description: 'action=stats 时按情绪/标签/名/用处关键词筛，如「嘲讽」「翻白眼」' },
-            file: { type: 'string', description: 'action=tag/view 的目标文件名（如 sticker-xxxx.gif）；action=keep 时为图片库（qq_image）里的文件名或已在库里的表情文件名' },
+            file: { type: 'string', description: 'action=select 时填写当前表情索引中存在且磁盘文件可用的精确文件名；候选列表仅供选图参考，不作为来源校验；action=tag/view 的目标文件名；action=keep 时为图片库（qq_image）里的文件名或已在库里的表情文件名' },
             emotion: { type: 'string', description: 'action=tag 时要改的情绪（笑/无语/可爱…）；action=keep 时顺手标情绪' },
             usage: { type: 'string', description: 'action=tag 时要改的用处' },
             tag: { type: 'string', description: 'action=tag 时要改的短标签' },
@@ -4525,8 +5305,8 @@ export class FishToolsWorld implements World {
           },
           required: [],
         },
-        handler: async (args) => {
-          const action = String(args.action ?? 'pick');
+        handler: async (args, invocation) => {
+          const action = String(args.action ?? 'candidates');
           const entries = await loadIndex(cfg.sticker.indexFile).catch(() => []);
           switch (action) {
             case 'stats': {
@@ -4535,7 +5315,7 @@ export class FishToolsWorld implements World {
             }
             case 'tag': {
               const file = String(args.file ?? '').trim();
-              if (!file) return 'tag 要指定 file（先 pick/stats 拿到文件名）。';
+              if (!file) return 'tag 要指定 file（先 candidates/stats 拿到文件名）。';
               const m = updateStickerMeta(entries, file, {
                 emotion: args.emotion as string | undefined,
                 usage: args.usage as string | undefined,
@@ -4625,34 +5405,71 @@ export class FishToolsWorld implements World {
               this.recordVisual('sticker', 'kept', { file: String(index[key].file), mood: keepLabel || undefined });
               return (already
                 ? `库里已经有这张了：${index[key].file}（内容相同，不重复存）。${note}`
-                : `收下了：${targetName}。发的时候用 [表情包:${targetName}]。${note}`);
+                : `收下了：${targetName}。若要发送，请先用 fish_sticker(action="select") 明确选中它。${note}`);
             }
-            default: {
+            case 'candidates': {
               const to = String(args.to ?? '').trim() || 'default';
-              const isGroup = to.startsWith('group:');
-              const baseCooldownSec = Math.max(0, Number(cfg.sticker.cooldownSec) || 0);
-              const cooldownSec = isGroup ? baseCooldownSec : Math.max(30, Math.round(baseCooldownSec / 2));
-              const cooldownMs = cooldownSec * 1000;
-              const last = this.stickerCooldown.get(to) ?? 0;
-              const left = cooldownMs - (Date.now() - last);
-              if (left > 0) return `刚用过表情包，还要等 ${Math.ceil(left / 1000)} 秒（${isGroup ? '群聊' : '私聊'}冷却 ${cooldownSec}s）。这次先用文字。`;
-
               const mood = String(args.mood ?? '').trim();
               const cf = stickerCountsFile(dirname(String(cfg.sticker.indexFile || '')));
               const counts = loadStickerCounts(cf);
               const used = new Set<string>([...(this.recentlyUsed.get(to) ?? []), ...counts.recent.map((x) => x.file)]);
-              const r = pickSticker(entries, mood, used);
-              if (r.ok) {
-                this.stickerCooldown.set(to, Date.now());
-                const sessionUsed = this.recentlyUsed.get(to) ?? new Set<string>();
-                sessionUsed.add(r.file!);
-                if (sessionUsed.size > 4) sessionUsed.delete(sessionUsed.values().next().value as string);
-                this.recentlyUsed.set(to, sessionUsed);
-                recordStickerPick(counts, r.file!, String(args.purpose ?? '').trim());
-                await saveStickerCounts(cf, counts);
-                this.recordVisual('sticker', 'picked', { file: r.file, chat: to, speaker: '小助手', mood });
+              const availableEntries = entries.filter((entry) => {
+                const file = String(entry.file ?? '');
+                if (!file || file === '.' || file === '..' || file.includes('/') || file.includes('\\') || basename(file) !== file) return false;
+                try { return statSync(join(cfg.sticker.emojiDir, file)).isFile(); } catch { return false; }
+              });
+              const result = listStickerCandidates(availableEntries, mood, used);
+              const candidates = result.candidates;
+              if (!result.ok) return result.message + '\n' + stickerCountsLine(counts);
+              if (!candidates.length) return '没有可用的本地图片文件；这次先不配图。\n' + stickerCountsLine(counts);
+              const details = candidates.slice(0, 12).map((entry) => {
+                const tags = [entry.label, entry.emotion, entry.tag, entry.usage].filter(Boolean).join('｜');
+                return '- ' + entry.file + (tags ? '：' + tags : '');
+              }).join('\n');
+              return '找到 ' + Math.min(candidates.length, 12) + ' 个「' + mood + '」可用候选；请结合语境明确选一个文件名：\n' + details + '\n' + stickerCountsLine(counts);
+            }
+            case 'select': {
+              const file = typeof args.file === 'string' ? args.file : '';
+              if (!file || file === '.' || file === '..' || /[\\/]/.test(file) || basename(file) !== file) {
+                return '请填写当前表情索引中的精确文件名；不接受路径。';
               }
-              return `${r.message}\n${stickerCountsLine(counts)}`;
+              const entry = entries.find((candidate) => candidate.file === file);
+              if (!entry) return '文件名不在当前表情索引中；请用 stats 或 candidates 查看可用文件。';
+              const target = join(cfg.sticker.emojiDir, entry.file);
+              try { if (!statSync(target).isFile()) return '这个表情文件当前不可用，请重新查看可用文件。'; }
+              catch { return '这个表情文件当前不可用，请重新查看可用文件。'; }
+
+              if (this.integratedMemory()) {
+                const port = (this.host as unknown as { confirmedSendReceiptPort?: { select: (invocation: unknown, request: { file: string; purpose: string }) => unknown } })?.confirmedSendReceiptPort;
+                if (!port) return '可信选图端口尚未接通；这次不能生成发送标记。';
+                try {
+                  const selected = await port.select(invocation, { file, purpose: String(args.purpose ?? '').trim() }) as { status?: string; file?: string };
+                  if (selected?.status !== 'selected' || selected.file !== file) return '本次选图未完成可信绑定，请重新选择。';
+                  return '已明确选择；发送前仍需复核原目标与文件内容。发送标记：[表情包:' + file + ']。';
+                } catch (error) { return '选图未通过可信校验：' + (error as Error).message; }
+              }
+
+              const to = String(args.to ?? '').trim() || 'default';
+              const isGroup = to.startsWith('group:');
+              const baseCooldownSec = Math.max(0, Number(cfg.sticker.cooldownSec) || 0);
+              const cooldownSec = isGroup ? baseCooldownSec : Math.max(30, Math.round(baseCooldownSec / 2));
+              const left = cooldownSec * 1000 - (Date.now() - (this.stickerCooldown.get(to) ?? 0));
+              if (left > 0) return '刚用过表情包，还要等 ' + Math.ceil(left / 1000) + ' 秒（' + (isGroup ? '群聊' : '私聊') + '冷却 ' + cooldownSec + 's）。';
+
+              const cf = stickerCountsFile(dirname(String(cfg.sticker.indexFile || '')));
+              const counts = loadStickerCounts(cf);
+              this.stickerCooldown.set(to, Date.now());
+              const sessionUsed = this.recentlyUsed.get(to) ?? new Set<string>();
+              sessionUsed.add(file);
+              if (sessionUsed.size > 4) sessionUsed.delete(sessionUsed.values().next().value as string);
+              this.recentlyUsed.set(to, sessionUsed);
+              recordStickerPick(counts, file, String(args.purpose ?? '').trim());
+              await saveStickerCounts(cf, counts);
+              this.recordVisual('sticker', 'picked', { file, chat: to, speaker: '小助手', mood: String(args.mood ?? '').trim() });
+              return '已明确选择；发送标记：[表情包:' + file + ']。可把这个标记放进 qq_send 正文。\n' + stickerCountsLine(counts);
+            }
+            default: {
+              return '未知 action。请用 candidates 查看候选，或用 select 明确选择文件。';
             }
           }
         },
@@ -4749,9 +5566,9 @@ export class FishToolsWorld implements World {
         parameters: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['query', 'recall', 'timeline', 'origin', 'meaning', 'events'], description: 'query=查原话出处；recall=合成回执；timeline=按天翻；origin=取原句；meaning=追加想法；events=展开折叠事件' },
+            action: { type: 'string', enum: ['query', 'recall', 'timeline', 'origin', 'meaning', 'events', 'image'], description: 'query=查原话出处；recall=合成回执；timeline=按天翻；origin=取原句；meaning=追加想法；events=展开折叠事件；image=按句柄认图' },
             query: { type: 'string', description: 'action=query/recall 时要查/回忆的那件事（自然语言，带人名/局号/关键词最容易对上）' },
-            to: { type: 'string', description: 'action=query 必填：这条回忆要给哪个会话看（group:915679169 / private:1000000000 / 桌宠）。把当前消息的会话标签原样抄进来；不猜收件人（猜「最近谁在说话」会把私聊原句漏进群，V-01 硬红线）。action=recall 时用来判跨场子红线' },
+            to: { type: 'string', description: 'action=query/recall/origin 必填：把当前消息的会话标签原样抄进来（group:群号 / private:QQ号 / 桌宠）' },
             detail: { type: 'boolean', description: 'action=query 要细说时置 true（展开到 5 条、每条带前后原文）；action=recall 要更长时置 true（预算 600→1200 字）' },
             includeHidden: { type: 'boolean', description: 'action=query 翻历史用：把已下沉的老条目也算进来；只想按 id 看某条直接在 query 写 id=<条目id>' },
             days: { type: 'integer', description: 'action=timeline 列最近几天（1~30，默认 7）' },
@@ -4817,34 +5634,32 @@ export class FishToolsWorld implements World {
               const memDir = String(cfg.memory?.dir ?? '').trim();
               if (!memDir) return '记忆目录没配。';
               const ref = String(args.ref ?? '').trim();
-              const NL = String.fromCharCode(10);
-              const ids: string[] = [];
-              const direct = ref.match(/^fish:(e_[A-Za-z0-9_\u4e00-\u9fff]{4,})$/);
-              if (direct) {
-                ids.push(direct[1]);
+              const target = String(args.to ?? '').trim();
+              if (!scopeKeyOf(target, this.chatAlias ?? undefined)) return '查看原话需要 to，请提供当前消息的会话标签。';
+              const directId = /^(?:fish:)?(e_[^\s]+)$/.exec(ref)?.[1];
+              let ids: string[];
+              let point = false;
+              if (directId) {
+                ids = [directId];
+              } else if (/^#?[0-9A-Za-z]{4}$/.test(ref)) {
+                const want = ref.replace(/^#/, '').toUpperCase();
+                const rows = this.memoryEntries().filter(entry => entry.id && (entry.id === ref || handleOf(entry.id) === want));
+                ids = [...new Set(rows.map(entry => entry.id))];
+                if (ids.length !== 1) return '找不到唯一、可查看的原话。';
               } else {
                 const pts = loadPoints(memDir, { shihaiDir: String(cfg.memory?.recall?.unified?.shihaiDir ?? '') }).points;
                 const p = pts.find((x) => x.handle === ref || x.id === ref);
-                if (!p) return `找不到识海点 ${ref}（#句柄 或 id）。`;
-                for (const ptr of p.pointers ?? []) if (ptr && !ids.includes(ptr)) ids.push(ptr);
-                for (const pm of String(p.provenance ?? '').matchAll(/fish:(e_[A-Za-z0-9_\u4e00-\u9fff]{4,})/g)) {
-                  if (!ids.includes(pm[1])) ids.push(pm[1]);
-                }
-                if (!ids.length) return `识海点 #${p.handle}「${p.gist}」没挂鱼脑指针，查不到原话。`;
+                if (!p) return '未找到可查看的原话。';
+                ids = [...new Set([...(p.pointers ?? []).map(ptr => ptr.replace(/^fish:/, '')), ...pointersIn(p.provenance)].filter(Boolean))];
+                point = true;
               }
-              const entries = loadEntries(join(memDir, 'entries.jsonl'));
-              const out: string[] = [];
-              for (const id of ids) {
-                const e = entries.find((x) => x && !x.invalid && String(x.id) === id);
-                if (e) {
-                  const who = String(e.src?.speaker ?? '').trim() || '说话人不详';
-                  out.push(`【${id}】${who} @ ${String(e.t ?? '')}：${e.text}`);
-                } else {
-                  out.push(`【${id}】这条在鱼脑原话里已找不到（可能被合并/归档了）。`);
-                }
-              }
-              if (!out.length) return `指针 ${ids.join('/')} 在鱼脑原话里都没命中。`;
-              return `识海点 ${ref} 指向的原话：${NL}${out.join(NL)}`;
+              const entries = this.lookupByIds(ids).filter(entry => this.canShowRawEntryInScope(entry, target));
+              if (!entries.length || entries.length !== ids.length) return '未找到可查看的原话。';
+              const out = entries.map(entry => {
+                const who = String(entry.src?.speaker ?? '').trim() || '说话人不详';
+                return `【${entry.id} · #${handleOf(entry.id)}】${who} @ ${String(entry.t ?? '')}：${entry.text}`;
+              });
+              return point ? [`识海点 ${ref} 指向的原话`, ...out].join('\n') : out[0];
             }
             case 'meaning': {
               const memDir = String(cfg.memory?.dir ?? '').trim();
@@ -4880,10 +5695,11 @@ export class FishToolsWorld implements World {
             default: {
               const q = String(args.query ?? '').trim();
               if (!q) return '没给 query。';
-              if (/(待收|候选|建议收|pending)/.test(q)) {
+              const directId = requestedEntryId(q);
+              if (!directId && /(待收|候选|建议收|pending)/.test(q)) {
                 return formatPendingDigest(loadPending(this.pendingFile()), 20);
               }
-              if (/(规矩|铁律|规则|禁忌)/.test(q)) {
+              if (!directId && /(规矩|铁律|规则|禁忌)/.test(q)) {
                 const rules = this.ruleList();
                 if (!rules.length) return '现在没有登记铁律（memory/rules.md 空的）。';
                 const ids = rules.map((r) => r.id).join('/');
@@ -4920,11 +5736,12 @@ export class FishToolsWorld implements World {
               if (!toKey) {
                 return 'to 认不出是哪个会话（给 group:<群号> / private:<QQ号> / 桌宠 这类明确写法）。';
               }
+              if (directId) return this.recall(q, { scope: explicitTo }).block || '未找到可查看的原话。';
               const hasHistory = this.memoryEntries().some((e) => {
                 const c = String(e.src?.chat || '');
                 return !!c && scopeKeyOf(c, this.chatAlias ?? undefined) === toKey;
               });
-              if (!hasHistory) {
+              if (!hasHistory && !this.coldAnchorsFor(q).length) {
                 const nowMs = Date.now();
                 const live = [...this.liveConvs.entries()]
                   .filter(([, t]) => nowMs - t < 30 * 60 * 1000)
@@ -4967,13 +5784,13 @@ export class FishToolsWorld implements World {
                   }
                 }
                 if (handles.length) {
-                  const got = handles
-                    .map((h) => this.pointByHandle(String(h)))
-                    .filter(Boolean)
-                    .slice(0, 3) as Array<{ handle: string; text: string; kind: string; provenance: string }>;
-                  if (!got.length && handles.length) {
-                    pointBlock = `【别名对上了 #${handles.join(' / #')}，但这条识海点还没落盘（她那边可能还在内存里，等写进 journal 就能翻到）。】`;
-                  }
+                  const { points } = loadPoints(wsDir, { shihaiDir: String(cfg.memory?.recall?.unified?.shihaiDir ?? '') });
+                  const got = [...new Set(handles.map(handle => handle.replace(/^#/, '')))].flatMap(handle => {
+                    const matching = points.filter(point => point.handle === handle);
+                    if (matching.length !== 1) return [];
+                    const point = matching[0];
+                    return this.pointVisibleInScope(point.provenance, explicitTo, point.pointers) ? [point] : [];
+                  }).slice(0, 3);
                   if (got.length) {
                     const lines3 = got.map((x) => `〔#${x.handle}${x.kind ? ' · ' + x.kind : ''}〕${String(x.text).slice(0, 300)}${x.provenance ? `（出处 ${x.provenance}）` : ''}`);
                     pointBlock = '【按你说的那个说法直接翻到的（识海点）】' + String.fromCharCode(10) + lines3.join(String.fromCharCode(10));
@@ -4985,14 +5802,15 @@ export class FishToolsWorld implements World {
               try {
                 const pinIds4 = this.hookPinIds(q).filter((x) => /^(e_|q_)/.test(String(x)));
                 if (pinIds4.length) {
-                  const gotE = this.lookupByIds(pinIds4.slice(0, 3));
+                  // COO-FIX-001：别名只是“指代”，不是授权。与普通召回同权：来源→目标不可见就不端正文。
+                  const gotE = this.lookupByIds(pinIds4.slice(0, 3)).filter((e) => this.canShowRawEntryInScope(e, explicitTo));
                   if (gotE.length) {
                     const linesE = gotE.map((e) => `${String(e.text || '').slice(0, 300)}（出处 ${String(e.src?.file || '')}:${Number(e.src?.line || 0)} · ${String(e.id || '')}）`);
                     aliasEntryBlock = '【按你说的那个说法直接翻到的】' + String.fromCharCode(10) + linesE.join(String.fromCharCode(10));
                   }
                 }
               } catch { /* 别名条目补位失败不影响检索 */ }
-              if (!r.block && !noteBlock && !pointBlock) return '记忆里没有相关的（entries.jsonl 和笔记库里都搜不到）。';
+              if (!r.block && !noteBlock && !pointBlock && !aliasEntryBlock) return '记忆里没有相关的（entries.jsonl 和笔记库里都搜不到）。';
               return [aliasEntryBlock, pointBlock, noteBlock, r.block].filter(Boolean).join(String.fromCharCode(10) + String.fromCharCode(10));
             }
           }
@@ -5011,7 +5829,7 @@ export class FishToolsWorld implements World {
             action: { type: 'string', enum: ['remember', 'learn', 'annotate', 'link', 'alias', 'rules', 'flow'], description: 'remember=写经历进识海；learn=记工作结论；annotate=打批注；link=连线；alias=补别名；rules=规矩收口；flow=顺连线牵念头' },
             op: { type: 'string', description: '子动作：learn=note/search/forget；annotate=find/write/list/search/tag；rules=list/adopt/drop；alias=add/list。默认：learn=search、annotate=find、rules=list、alias=add' },
             // remember
-            kind: { type: 'string', enum: ['qinli', 'laili', 'renshi', 'zhishi'], description: 'action=remember：qinli=亲历；laili=来历设定；renshi=认识的人；zhishi=知识' },
+            kind: { type: 'string', enum: ['qinli', 'laili', 'renshi', 'zhishi', 'renwu'], description: 'action=remember：qinli=亲历；laili=来历设定；renshi=认识；zhishi=知识；renwu=人物' },
             text: { type: 'string', description: 'action=remember 正文（写完不可改）/ action=learn 笔记内容 / action=annotate 批注正文（≤80 字）' },
             gist: { type: 'string', description: 'action=remember：一句话摘要（≤36 字）' },
             ask: { type: 'array', items: { type: 'string' }, description: 'action=remember：1~3 个「以后我可能怎么问这件事」的短说法（2~20 字），写记忆时必带；换说法查询靠它命中' },
@@ -5056,14 +5874,36 @@ export class FishToolsWorld implements World {
               let provenance = String(args.provenance ?? '').trim();
               const entriesFile = memDir ? join(memDir, 'entries.jsonl') : '';
               if (sourceId) {
-                const found = loadEntries(entriesFile).find((e) => e && !e.invalid && !e.hidden && String(e.id) === sourceId);
+                const all0 = loadEntries(entriesFile);
+                const wantRaw = sourceId.trim().replace(/^fish:/, '');
+                let found = all0.find((e) => e && !e.invalid && !e.hidden && String(e.id) === wantRaw);
                 if (!found) {
-                  return `sourceEntryId=${sourceId} 在鱼脑原话里找不到（要 e_/q_ 开头的原话条目 id）。换个对的 id，或直接写 provenance，或 noSource:true。`;
+                  const hm = wantRaw.match(/^#?([0-9A-Za-z]{4})$/);
+                  if (hm) {
+                    const want = hm[1].toUpperCase();
+                    found = all0.find((e) => e && handleOf(String(e.id)) === want);
+                  }
                 }
-                provenance = `fish:${sourceId}`;
+                if (!found) {
+                  const fm = wantRaw.match(/^(.+?\.md):(\d+)$/i);
+                  if (fm) {
+                    const base = fm[1].replace(/\\/g, '/').split('/').pop() ?? '';
+                    const line0 = Number(fm[2]);
+                    found = all0.find((e) => e && String(e.src?.file ?? '').endsWith(base) && Number(e.src?.line ?? 0) === line0);
+                  }
+                }
+                if (!found) {
+                  const stem = wantRaw.replace(/[_-][0-9A-Za-z]{4}$/, '');
+                  const near = all0.filter((e) => e && String(e.id).startsWith(`${stem}_`)).slice(-3).map((e) => String(e.id));
+                  const tip = near.length ? `；同前缀的还有 ${near.join(' / ')}` : '';
+                  return `sourceEntryId=${sourceId} 在鱼脑原话里找不到${tip}。也可以直接给回执里的 #句柄（4 位大写码）或出处行号（形如 2026-11-04/私聊-1476831728.md:127）。`;
+                }
+                provenance = `fish:${String(found.id)}`;
               }
               const noSource = args.noSource === true;
-              if (!/fish:e_/.test(provenance) && !noSource) {
+              // 2026-11-04（新装用户实测）：库里一条原话都没有时，挂不上出处是必然的，不该一律拒写。
+              const freshLib = loadEntries(entriesFile).length === 0;
+              if (!/fish:e_/.test(provenance) && !noSource && !freshLib) {
                 const NL = String.fromCharCode(10);
                 const cands = suggestSourcesForText(String(args.text ?? ''), loadEntries(entriesFile), 3);
                 const candLines = cands.length
@@ -5091,7 +5931,7 @@ export class FishToolsWorld implements World {
                 feeling: args.feeling as string | undefined,
                 thought: args.thought as string | undefined,
                 provenance: provenance || undefined,
-                noSource,
+                noSource: noSource || freshLib,
               }, memDir);
               if ('error' in r) return `没写进去：${r.error}`;
               this.addCycleScore(5);
@@ -5099,9 +5939,12 @@ export class FishToolsWorld implements World {
                 this.moodCache = null;
               }
               const NL = String.fromCharCode(10);
-              const parts: string[] = noSource
+              const parts: string[] = noSource || freshLib
                 ? [`已记入识海 #${r.handle}（摘要「${r.gist}」），显式标「无出处」。原文不可改：看法变了用 fish_memory action=meaning 追加。`]
                 : [`已记入识海 #${r.handle}（摘要「${r.gist}」），出处 ${provenance}。原文不可改：看法变了用 fish_memory action=meaning 追加。`];
+              if (freshLib) {
+                parts.push(String.fromCharCode(10) + '（这是「新库」的第一批记忆：库里还没有任何原话可挂出处，先按「无出处」记下；等有原话了，之后写记忆会要求带 sourceEntryId。）');
+              }
               if (!String(args.mood ?? '').trim()) {
                 parts.push(`（这条没填情绪。要补就调 fish_shihai action=mood：ref=#${r.handle}，mood 从 ${MOODS.join('/')} 里挑一个——只补情绪这一格，原文不动。）`);
               }
@@ -5351,18 +6194,15 @@ export class FishToolsWorld implements World {
               const cand = list.find((c) => c.id === id);
               if (!cand) return `找不到候选「${id}」（先 op=list 看当前列表，可能已经处理过了）。`;
               if (op === 'drop') {
-                savePending(pf, list.filter((c) => c.id !== id));
+                savePending(pf, list.filter((c) => c.id !== id),{base:list});
                 return `已丢弃候选「${id}」：${cand.text}`;
               }
               if (op === 'adopt') {
                 const note = String(args.note ?? '').trim().replace(/[\r\n]+/g, ' ').slice(0, 120);
                 const line = `- ${cand.text}${note ? ` @triggers: ${note}` : ''}`;
                 const rf = this.rulesFile();
-                const existing = existsSync(rf) ? readFileSync(rf, 'utf8') : '';
-                const body = existing.replace(/\r?\n*$/, '');
-                await writeFile(rf, (body ? body + '\n' : '') + line + '\n', 'utf8');
+                adoptPending(pf,rf,cand,note);
                 clearRulesCache();
-                savePending(pf, list.filter((c) => c.id !== id));
                 return `已收进铁律（memory/rules.md）：${line}。这条现在进常驻前缀了。`;
               }
               return `未知 op「${op}」（list/adopt/drop）。`;
@@ -5452,21 +6292,33 @@ export class FishToolsWorld implements World {
               if (op === 'list') {
                 const list = loadSummaries(file);
                 if (list.length === 0) return '还没有感知摘要。';
-                return list.map((s) => `[${s.createdAt}] ${s.text}${s.refs.length ? '（回指：' + s.refs.join('、') + '）' : ''}`).join('\n');
+                const current = loadEntries(join(dir, 'entries.jsonl')).map(perceptEventFromEntry);
+                return list.map((s) => {
+                  const quality = summaryQuality(s, current);
+                  return `[${s.createdAt}] [${quality.status}${quality.issues.length ? ': ' + quality.issues.join(', ') : ''}] ${s.text}${s.refs.length ? '（回指：' + s.refs.join('、') + '）' : ''}`;
+                }).join('\n');
               }
               if (op === 'save') {
                 const text = String(args.text ?? '').trim();
                 if (!text) return 'save 要 text（概括好的 1~2 句话）。';
-                const refs = Array.isArray(args.refs) ? (args.refs as string[]).map(String).filter((r) => r.trim()).filter((v, i, a) => a.indexOf(v) === i) : [];
-                const list = loadSummaries(file);
-                list.push({ id: 'p_' + Date.now(), fromAt: 0, toAt: 0, text, refs, createdAt: new Date().toISOString() });
-                saveSummaries(file, list);
-                return '已存一条感知摘要：' + text;
+                if (!Array.isArray(args.refs) || !args.refs.length || args.refs.some((ref) => typeof ref !== 'string' || !ref.trim())) return 'save 要 refs：逐条提供能核对的原话回指。';
+                const refs = [...new Set((args.refs as string[]).map((ref) => ref.trim()))];
+                const entries = loadEntries(join(dir, 'entries.jsonl'));
+                const events: PerceptEvent[] = [];
+                for (const ref of refs) {
+                  const matches = entries.filter((entry) => 'fish:' + entry.id === ref);
+                  if (matches.length !== 1) return '来源回指缺失或不唯一：' + ref;
+                  const event = perceptEventFromEntry(matches[0]);
+                  if (event.evidenceKind === 'derived-summary') return '不能把派生摘要作为新的感知来源：' + ref;
+                  events.push(event);
+                }
+                const result = appendSummary(file, createPerceptSummary(events, text));
+                return (result.inserted ? '已存一条感知摘要：' : '该来源窗口已有感知摘要：') + result.summary.text;
               }
               const entries = loadEntries(join(dir, 'entries.jsonl'));
               if (entries.length === 0) return '（还没有可摘要的近期条目）';
               const recent = entries.slice(-30);
-              const events: PerceptEvent[] = recent.map((e) => ({ at: Date.parse(String(e.t || '')) || 0, speaker: String(e.src?.speaker || ''), text: String(e.text || ''), ref: 'fish:' + e.id }));
+              const events: PerceptEvent[] = recent.map(perceptEventFromEntry).filter((event) => event.evidenceKind !== 'derived-summary');
               return buildSummaryPrompt(events);
             }
             case 'self': {
@@ -5513,6 +6365,10 @@ export class FishToolsWorld implements World {
               }
             }
             case 'now': {
+              // 2026-11-05 接线：面板「小道具 · 现在几点 › 启用这组」以前是假开关（代码只读 timeZone）。
+              if (cfg.clock?.enabled === false) {
+                return '时间替身关着（面板 › 小道具 · 现在几点 › 启用这组）。要看时间得先让主人打开。';
+              }
               return nowLine(String(cfg.clock?.timeZone ?? '').trim() || SYSTEM_TZ);
             }
             case 'presence': {
@@ -5824,19 +6680,22 @@ export class FishToolsWorld implements World {
             }
             case 'seen': {
               if (!memDir) return '记忆目录没配。';
+              // 2026-11-10（89dd 评估 §7.3 ①）：见闻回执只在主人这一侧展开正文/反应/出处；
+              // 群和别人的私聊里只报条数+来源（见 renderSeen 注释）。判据拿不准一律当「不是主人这一侧」。
+              const seenOpts = { ownerSide: this.currentIsOwnerSide() };
               const act = String(args.op ?? 'write');
               if (act === 'list') {
-                return renderSeen(listSeen(memDir, { source: args.source as string | undefined, day: args.day as string | undefined }), '见闻');
+                return renderSeen(listSeen(memDir, { source: args.source as string | undefined, day: args.day as string | undefined }), '见闻', seenOpts);
               }
               if (act === 'search') {
                 const q = String(args.q ?? '').trim();
                 if (!q) return 'search 要 q（关键词）。';
-                return renderSeen(searchSeen(memDir, q), `按「${q}」搜`);
+                return renderSeen(searchSeen(memDir, q), `按「${q}」搜`, seenOpts);
               }
               if (act === 'bypointer') {
                 const ptr = String(args.pointer ?? '').trim();
                 if (!ptr) return 'bypointer 要 pointer（fish:<id> 或 #短码）。';
-                return renderSeen(seenByPointer(memDir, ptr), `挂了指针 ${ptr} 的见闻`);
+                return renderSeen(seenByPointer(memDir, ptr), `挂了指针 ${ptr} 的见闻`, seenOpts);
               }
               if (act === 'stats') {
                 const st = seenStats(memDir);
@@ -5891,12 +6750,13 @@ ${formatExperiences(rows)}`;
       const tcfg = { ...TOGETHER_DEFAULTS, ...(cfg.together ?? {}) };
       list.push({
         name: 'fish_life',
-        description: '作息与共同经历：life_now 看状态；life_set 改在做什么；life_event 记小事；together_recall 查话头；together_note 记事；together_thread 开话头；together_resolve 结话头 | who 必填对方 QQ 号，别人的不记',
+        description: '作息与共同经历：day_now/day_recall 看食时日账；life_now 看旧短期状态；life_set 改在做什么；life_event 记小事；together_recall 查话头；together_note 记事；together_thread 开话头；together_resolve 结话头 | who 必填对方 QQ 号，别人的不记',
         tags: ['read', 'write'],
         parameters: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['life_now', 'life_set', 'life_event', 'together_recall', 'together_note', 'together_thread', 'together_resolve'], description: '分发到哪个功能（默认 life_now）' },
+            action: { type: 'string', enum: ['day_now', 'day_recall', 'life_now', 'life_set', 'life_event', 'together_recall', 'together_note', 'together_thread', 'together_resolve'], description: '分发到哪个功能（默认 day_now）' },
+            date: { type: 'string', description: 'day_recall：目标日期，YYYY-MM-DD，默认今天' },
             detail: { type: 'boolean', description: 'life_now：true 时额外回「最近心境原文 + 最近记下的几件事」' },
             activity: { type: 'string', description: 'life_set：一句话，例如「在煮东西，快好了」' },
             text: { type: 'string', description: 'life_event=一句话小事；together_note=这件事本身(≤200字)；together_thread=要接的是什么(≤200字)' },
@@ -5911,9 +6771,23 @@ ${formatExperiences(rows)}`;
           required: [],
         },
         handler: async (args) => {
-          const action = String(args.action ?? 'life_now');
+          const action = String(args.action ?? 'day_now');
           const dir = String(cfg.memory?.dir ?? '').trim();
           switch (action) {
+            case 'day_now': {
+              if (!dir) return '记忆目录没配，食时日账不可用。';
+              try {
+                const day = feastDateNow();
+                return renderFeastDay(readFeastDay(dir, day), args.detail === true);
+              } catch (err) { return `食时日账读取失败：${(err as Error).message}`; }
+            }
+            case 'day_recall': {
+              if (!dir) return '记忆目录没配，食时日账不可用。';
+              const requested = String(args.date ?? '').trim();
+              const day = requested || feastDateNow();
+              try { return renderFeastDay(readFeastDay(dir, day), args.detail === true); }
+              catch (err) { return `食时日账读取失败：${(err as Error).message}`; }
+            }
             case 'life_now': {
               if (!dir) return '记忆目录没配，作息记不了。';
               const file = join(dir, '..', '..', 'data', 'humanlike', 'life.json');
@@ -6064,17 +6938,7 @@ ${formatExperiences(rows)}`;
     return join(String(this.opts.cfg.memory?.dir ?? ''), 'entries.jsonl');
   }
 
-  /** 带缓存的条目载入：文件 mtime 变了才重读；读时把 hits 台账折叠进 hits/lastHitAt。 */
-  /**
-   * ⑤（2026-10-29 19:2x 主人拍板）：索引跨轮缓存 / 后台重建 —— 治「建索引超预算」。
-   *
-   * 背景：库 2.7k 条时整库建索引 ~450ms，超过 300ms 预算；原来每 1.5s 轮询（有事件时）
-   * 和每次 `fish_memory` 调用都重建一次。现在：
-   *   · 版本没变（entries.jsonl + 命题文件 mtime/size 都没动）→ 直接复用缓存，0 成本
-   *   · 版本变了 + 有旧索引 → 先用旧的，**后台** setTimeout 重建，不阻塞 tick
-   *   · 版本变了 + 没有旧索引（冷启动）→ 同步建一次
-   *   · 她主动调 fish_memory 时（fresh=true）→ 同步重建，保证她查的是最新的
-   */
+  /** 索引按实际条目池内容复用；内容变化时同步重建，避免新池配旧索引。 */
   private entriesVersion(): string {
     const parts: string[] = [];
     try {
@@ -6107,7 +6971,7 @@ ${formatExperiences(rows)}`;
     ) {
       this.lastIndexWarnAt = Date.now();
       this.host?.log.warn(
-        `[fishtools] 建索引 ${idxMs}ms 超预算（${entries.length} 条）：已改后台重建，轮询不再被它卡住`
+        `[fishtools] 建索引 ${idxMs}ms 超预算（${entries.length} 条）：为保持快照一致性，本次同步重建；性能优化待验收`
       );
     }
     return index;
@@ -6120,33 +6984,37 @@ ${formatExperiences(rows)}`;
    */
 
   private indexFor(entries: Entry[], opts: { fresh?: boolean } = {}): SearchIndex {
-    const version = `${this.entriesVersion()}#${entries.length}`;
+    // The index belongs to this exact pool, including filters and derived entries.
+    // File metadata and row count cannot identify its contents.
+    const lexical = entries.filter(e => !e.invalid && !e.hidden);
+    const version = createHash('sha256').update(JSON.stringify(lexical.map(e =>
+      [e.id, e.text, e.tags ?? [], e.src?.chat ?? '']
+    ))).digest('hex');
     const hit = this.idxCache;
-    if (hit && hit.version === version) return hit.index;
-    if (hit && opts.fresh !== true) {
-      this.rebuildIndexSoon(entries, version);
-      return hit.index;
+    if (hit && hit.version === version) {
+      // BM25/graph depend only on lexical fields; ranking still reads current rows.
+      const index = hit.index;
+      index.byId = new Map(lexical.map(e => [e.id, e]));
+      this.idxCache = { version, index, entries };
+      return index;
     }
     const index = this.buildIndexAndWarn(entries);
     this.idxCache = { version, index, entries };
     return index;
   }
 
-  /** 后台重建（不阻塞 tick） */
-  private rebuildIndexSoon(entries: Entry[], version: string): void {
-    if (this.idxRebuilding) return;
-    this.idxRebuilding = true;
-    setTimeout(() => {
-      try {
-        const index = this.buildIndexAndWarn(entries);
-        this.idxCache = { version, index, entries };
-        this.host?.log.debug?.(`索引后台重建完成 ${this.idxLastBuildMs}ms（${entries.length} 条）`);
-      } catch {
-        /* 重建失败就继续用旧索引 */
-      } finally {
-        this.idxRebuilding = false;
-      }
-    }, 0);
+  /** Configuration and in-memory aliases are inputs to visibility, never authority. */
+  private recallPolicyRevision(): string {
+    return createHash('sha256').update(JSON.stringify({
+      memory: this.opts.cfg.memory ?? {},
+      brain: this.opts.cfg.brain ?? {},
+      aliases: this.chatAlias ? [...this.chatAlias.entries()].sort(([a], [b]) => a.localeCompare(b)) : [],
+      inferredOwner: this.ownerQqCache?.qq ?? '',
+    })).digest('hex');
+  }
+
+  private recallDataRevision(): string {
+    return memoryDataRevision(String(this.opts.cfg.memory?.dir ?? ''), this.opts.cfg.memory?.notes?.enabled !== false);
   }
 
   private memoryEntries() {
@@ -6173,8 +7041,11 @@ ${formatExperiences(rows)}`;
         }
       }
     }
+    // COO-DATA-001：修订侧车比 mtime 可信；外部进程提交后也会立即被这里发现。
+    const rev = this.recallDataRevision();
+    const policy = this.recallPolicyRevision();
     const c = this.memoryCache;
-    if (c && c.mtime === mtime + pm && Date.now() - c.at < 600000) return c.entries;
+    if (c && c.mtime === mtime + pm && c.rev === rev && c.policy === policy && Date.now() - c.at < 600000) return c.entries;
     const entries = loadEntries(file);
     // 2026-10-28 P0：hits/lastHitAt 以前是死字段（全库零写回点），晋升和时相衰减都没数据。
     // 现在写回走 memory/entries.hits.jsonl 台账，读时折叠（max 语义，幂等、不和 saveEntries 双计）。
@@ -6191,10 +7062,21 @@ ${formatExperiences(rows)}`;
     try {
       const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
       if (dir && this.opts.cfg.memory?.props?.enabled !== false) {
-        const props = loadPropositionEntries(dir, this.ownerQq());
+        // 2026-11-10（W13 假场子闸）：chatKey 归一不出真实场子的 L2a 不进池（`on` 默认）。
+        // `shadow` 只统计不丢 —— 部署第一步用它核对会丢多少条，`off` 回滚。
+        const strict = this.opts.cfg.memory?.props?.scopeStrict;
+        const props = loadPropositionEntries(dir, this.ownerQq(), { scopeStrict: strict });
         if (props.length) {
           entries.push(...props);
           this.lastPropCount = props.length;
+        }
+        const audit = propositionScopeAudit();
+        if (audit && audit.mode !== 'off') {
+          const line =
+            `命题场子闸(${audit.mode})：L2a 真=${audit.l2a.real} 假=${audit.l2a.fake}` +
+            ` / L2b 真=${audit.l2b.real} 假=${audit.l2b.fake} / 进池=${props.length}`;
+          this.lastPropScope = line;
+          this.host?.log.info(line);
         }
         // 鱼脑 ③：看过的视频也是记忆（browser.video.scene 采样 → 聚合 → 一条「看过什么」）
         if (this.opts.cfg.brain?.media?.enabled !== false) {
@@ -6251,7 +7133,9 @@ ${formatExperiences(rows)}`;
     } catch (err) {
       this.host?.log.warn(`笔记本加载失败（不影响其它召回）：${(err as Error).message}`);
     }
-    this.memoryCache = { at: Date.now(), mtime: mtime + pm, entries };
+    if (this.recallDataRevision() === rev && this.recallPolicyRevision() === policy) {
+      this.memoryCache = { at: Date.now(), mtime: mtime + pm, rev, policy, entries };
+    }
     return entries;
   }
 
@@ -6261,8 +7145,12 @@ ${formatExperiences(rows)}`;
   /** 鱼脑 ①：主动找我 —— 状态（懒加载 + 落盘 purpose-state.json） */
   private purposeStateCache: PurposeState | null = null;
 
-  /** 鱼脑 ①：上次跑 purpose 决策的时间（每 20 分钟最多一次） */
-  private lastPurposeTickAt = 0;
+  /**
+   * 鱼脑 ①：上次跑 purpose 决策的时间（每 20 分钟最多一次）。
+   * 2026-11-11：初值改成 Date.now() —— 重启后先空满一个节流窗口再评估，
+   * 等 autoRecallTickInner 把 lastExternalAt 回填完；否则 busy 闸失效、开机几秒就开口。
+   */
+  private lastPurposeTickAt = Date.now();
 
   /** 鱼脑 ①：最近一次外部消息 / 她自己的消息时间（给 purpose 判断闲置用） */
   private lastExternalAt = 0;
@@ -6273,6 +7161,8 @@ ${formatExperiences(rows)}`;
 
   /** W11：上一轮加载进来的命题条数（给日志和 webUi 用） */
   private lastPropCount = 0;
+  /** 最近一次命题场子闸的统计（诊断/日志用） */
+  private lastPropScope = '';
 
   /**
    * 记命中（2026-10-28 P0-1）：把这一轮真正被注入的条目写进台账，并同步内存缓存。
@@ -6432,6 +7322,42 @@ ${formatExperiences(rows)}`;
     }
   }
 
+  /**
+   * COO-FIX-001：query 的 id= 直达、别名补位与普通召回**共用同一套**「来源→目标」可见性判定。
+   * 只回答「这条原文能不能给 scope 这个目标会话看」，策略本身仍由 crossAllowed 决定；
+   * 不得用于顺带修改记忆格式/写库/排序。
+   */
+  private canShowEntryInScope(e: Entry, scopeChat: string): boolean {
+    const scope = String(scopeChat ?? '').trim();
+    if (!scope || !isRecallableEntry(e)) return false;
+    // COO-FIX-001R：不能仅凭文件名 `牌局账.md` 放行——同名文件不等于公共账本，
+    // 一律交给 crossAllowed 按来源会话判定；主人侧/同场子仍按既有规则可见。
+    const hc = String(e?.src?.chat || '');
+    if (!hc) return false; // 来源未知 ≠ 公开
+    return crossAllowed(hc, scope, this.ownerQq(), this.chatAlias ?? undefined, false);
+  }
+
+  private canShowRawEntryInScope(entry: Entry, target: string): boolean {
+    if (!isRecallableEntry(entry)) return false;
+    const from = String(entry.src?.chat ?? '');
+    const aliases = this.chatAlias ?? undefined;
+    if (canSee(from, target, aliases)) return true;
+    const owner = this.ownerQq();
+    return subjectOf(target, owner, aliases) === 'owner' && crossAllowed(from, target, owner, aliases, false);
+  }
+
+  /**
+   * 识海点补位的保守边界（COO-FIX-001R）：provenance 里的每一个引用都必须完整解析到
+   * 实际条目，且每一条都符合目标会话的可见性；任一缺失/禁止/空引用都不展开整点。
+   * 指针只是来源线索，不是授权；不允许用“任一可见”代替“全部可见”。
+   */
+  private pointVisibleInScope(prov: string, scopeChat: string, pointers: readonly string[] = []): boolean {
+    const ids = [...new Set([...pointers, ...pointersIn(prov)])];
+    if (!ids.length) return false;
+    const rows = this.lookupByIds(ids);
+    return rows.length === ids.length && rows.every(entry => this.canShowRawEntryInScope(entry, scopeChat));
+  }
+
   /** 按问题召回：给 fish_memory 工具用（同步，纯本地）。 */
   private recall(
     query: string,
@@ -6441,10 +7367,25 @@ ${formatExperiences(rows)}`;
       includeHidden?: boolean;
       /** 2026-10-30（V-1）向量召回（可选）：传了才用混合打分，不传等价纯 BM25 */
     },
-  ): { block: string; count: number } {
+  ): { block: string; count: number; matches?: Entry[]; topScore?: number } {
     const cfg = this.opts.cfg;
     if (cfg.enabled === false || cfg.memory?.recall?.enabled === false) return { block: '', count: 0 };
     const qRaw = String(query ?? '').trim();
+    const idProbe = requestedEntryId(qRaw);
+    if (idProbe) {
+      const hit = this.lookupByIds([idProbe])[0];
+      if (!hit || !this.canShowRawEntryInScope(hit, String(opts?.scope ?? ''))) return { block: '', count: 0 };
+      const text = hit.text.slice(0, 120);
+      const when = String(hit.t || '').replace('T', ' ').slice(0, 16);
+      const sunken = hit.hot === false;
+      return {
+        block: `【按 id 取到一条${sunken ? '（已下沉，不参与日常召回）' : ''}】\n`
+          + `1) 【${poolLabel(hit)} · ${when} · ${String(hit.src?.speaker || '')}】${text}\n`
+          + `出处 ${hit.src?.file}:${hit.src?.line}`,
+        count: 1,
+        matches: [hit],
+      };
+    }
     // 2026-11-02（T1 定位）：recall 入口留痕，配合 FISH_DEBUG_RECALL=1 打开
     // 2026-11-02（T1）：除了环境变量，命中这条极端样本时也强制留痕（查完即摘）
     const __rdbg = process.env.FISH_DEBUG_RECALL === '1' || /白说|落盘修好/.test(qRaw);
@@ -6461,15 +7402,22 @@ ${formatExperiences(rows)}`;
       ? (this.keywordQuery(qRaw) || qRaw.slice(0, LONG_QUERY_LIMIT))
       : qRaw;
     if (!q) return { block: '', count: 0 };
+    const pinIdsForPool = this.hookPinIds(q);
+    const mayReadCold = this.coldAnchorsFor(q).length > 0;
+    // Cold shard revisions are outside memoryDataRevision.
+    const cacheable = pinIdsForPool.length === 0 && !mayReadCold;
     /**
      * 2026-10-30（B-1）：同一 (query, 场子, detail) 10 分钟内复用同一份结果 ——
      * 排序层的抖动（分钟桶 jitter / 池插入顺序）在 world.ts 之外，这是能保证"答案不换人"的唯一杠杆。
      */
     // 缓存键必须带上 includeHidden（否则"翻历史"会拿到普通召回的旧结果）
-    const cacheKey = `${q}|${String(opts?.scope ?? '')}|${opts?.detail === true ? 'd' : 's'}|${opts?.includeHidden === true ? 'h' : 'a'}`;
-    const hitCache = this.toolRecallCache.get(cacheKey);
+    // COO-DATA-001：缓存键带数据修订，外部提交后旧结果自然失效。
+    const dataRev = this.recallDataRevision();
+    const policyRev = this.recallPolicyRevision();
+    const cacheKey = `${q}|${String(opts?.scope ?? '')}|${opts?.detail === true ? 'd' : 's'}|${opts?.includeHidden === true ? 'h' : 'a'}|${dataRev}|${policyRev}`;
+    const hitCache = cacheable ? this.toolRecallCache.get(cacheKey) : undefined;
     if (hitCache && Date.now() - hitCache.at < 10 * 60 * 1000) {
-      return { block: hitCache.block, count: hitCache.count };
+      return { block: hitCache.block, count: hitCache.count, matches: hitCache.matches };
     }
     const entriesAll = this.memoryEntries();
     /**
@@ -6479,13 +7427,11 @@ ${formatExperiences(rows)}`;
      *   · 平时不参与召回，也不计入容量软线（见下方 checkCapacity 处）。
      */
     const sunkenCount = entriesAll.filter((e) => (e as Entry & { hot?: boolean }).hot === false).length;
-    const idProbe = /(?:^|\s|，|,)id\s*=\s*([^\s，,]{4,})/.exec(q)?.[1] ?? ''; // 2026-11-02 修：原正则只认 ASCII，中文 id（如 e_20261102_私聊-...）被截断成 e_20261102_，id= 直取永远失败
-    const includeSunken = opts?.detail === true || opts?.includeHidden === true || !!idProbe;
+    const includeSunken = opts?.detail === true || opts?.includeHidden === true;
     const entries = includeSunken ? entriesAll : entriesAll.filter((e) => (e as Entry & { hot?: boolean }).hot !== false);
     // 2026-10-30（B-1）：检索用「命中历史清零」的副本，排序不再随召回次数漂移
     // 🎯 2026-10-30 深夜（Lead）：别名指向的条目若不在热库（已进冷库），先把它取回来并入排序池 ——
     //    否则她在钩子目录里写的"别忘了"会因为一次搬库就彻底失效（今天真的发生了两次）。
-    const pinIdsForPool = this.hookPinIds(q);
     let rankPool = entries;
     if (pinIdsForPool.length) {
       const have = new Set(entries.map((e) => String(e.id)));
@@ -6502,25 +7448,7 @@ ${formatExperiences(rows)}`;
      * 「记忆里没有相关的」，于是**新装用户永远看到"没有"**，哪怕她其实还没开始记事。
      * 现在空库也给出**明确的解释**，让新用户知道"不是坏了，是还没攒到东西"以及怎么攒。
      */
-    /**
-     * 2026-10-30（C-1 回捞路径②）：**明确写了 `id=…`** 就直接取那一条（下沉的也取），
-     * 这是"下沉不等于丢失"最硬的一条：她拿着 id 来问，就一定给。
-     */
-    if (idProbe) {
-      const hit = entriesAll.find((e) => String(e.id) === idProbe);
-      if (hit) {
-        const text = String(hit.text || '');
-        const when = String(hit.t || '').replace('T', ' ').slice(0, 16);
-        const sunken = (hit as Entry & { hot?: boolean }).hot === false;
-        return {
-          block: `【按 id 取到一条${sunken ? '（已下沉，不参与日常召回）' : ''}】${String.fromCharCode(10)}`
-            + `1) 【${poolLabel(hit)} · ${when} · ${String(hit.src?.speaker || '')}】${text.slice(0, 120)}`
-            + String.fromCharCode(10) + `出处 ${hit.src?.file}:${hit.src?.line}`,
-          count: 1,
-        };
-      }
-    }
-    if (entries.length === 0) {
+    if (rankPool.length === 0 && !mayReadCold) {
       return {
         block:
           '我的记忆库现在是空的（还没攒到任何一条）。' +
@@ -6691,19 +7619,14 @@ ${formatExperiences(rows)}`;
     const scope = String(opts?.scope ?? '').trim();
     let droppedScope = 0;
     if (scope) {
-      const ownerQq = this.ownerQq();
       const kept: Hit[] = [];
       for (const h of hits) {
         const hc = String(h.src?.chat || '');
         /**
-         * 场子中立的账本（2026-11-04）：`牌局账.md` 记的是「我这局是谁、赢没赢」，
-         * 属于她自己的档案，不属于任何一个人的私聊；按会话闸过滤会让「当狼」在桌宠里永远查空。
-         * 只放这一个白名单，别的不动（隐私红线照旧）。
+         * COO-FIX-001R：不再按文件名 `牌局账.md` 放行，统一走 canShowEntryInScope/crossAllowed。
+         * 同场子与主人侧仍按既有规则可见；第三方私聊、别群与来源未知一律拒绝。
          */
-        const base = String(h.src?.file || '').split('/').pop() || '';
-        if (base === '牌局账.md') { kept.push(h); continue; }
-        if (!hc) { droppedScope += 1; continue; }
-        if (!crossAllowed(hc, scope, ownerQq, this.chatAlias ?? undefined, false)) {
+        if (!this.canShowEntryInScope(h, scope)) {
           droppedScope += 1;
           continue;
         }
@@ -6713,7 +7636,7 @@ ${formatExperiences(rows)}`;
         kept.push(h);
       }
       hits = kept;
-    if (__rdbg) this.host?.log.info(`[召回·阶段:scope过滤后] n=${hits.length}`);
+      if (__rdbg) this.host?.log.info(`[召回·阶段:scope过滤后] n=${hits.length}`);
     }
     /**
      * ⑤（2026-10-29 19:0x，桌宠体验⑤）：**规矩/偏好 与 经历 分池给名额**。
@@ -7038,6 +7961,7 @@ __b = hits.slice();
         const qTerms = this.queryTerms(q).filter((t) => String(t).length >= 2 && !TIMEISH.has(String(t)));
         const recent = [...entries]
           .filter((e) => !e.invalid && !e.hidden && String(e.region || '') !== 'note')
+          .filter((e) => this.canShowRawEntryInScope(e, String(opts?.scope ?? '')))
           .sort((a, b) => (Date.parse(b.t) || 0) - (Date.parse(a.t) || 0))
           .slice(0, 30);
         const scored = recent
@@ -7173,9 +8097,12 @@ __b = hits.slice();
     }
     this.runCounters.injectChars += block.length;
     this.logRetrieve(q, topK, ms, block.length > 0, hits);
+    const matches = hits.slice(0, 8) as unknown as Entry[];
     // 2026-10-30（B-1）：结果钉住 10 分钟（见 toolRecallCache 注释）
     try {
-      this.toolRecallCache.set(cacheKey, { at: Date.now(), block, count: hits.length });
+      if (cacheable && this.recallDataRevision() === dataRev && this.recallPolicyRevision() === policyRev) {
+        this.toolRecallCache.set(cacheKey, { at: Date.now(), block, count: hits.length, matches });
+      }
       if (this.toolRecallCache.size > 200) {
         const keep = [...this.toolRecallCache.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, 100);
         this.toolRecallCache = new Map(keep);
@@ -7183,7 +8110,6 @@ __b = hits.slice();
     } catch {
       /* 缓存写不进去就算了 */
     }
-    this.lastRecallHits = hits.slice(0, 8); // 给 fish_memory(action="recall") 用（已过闸门/会话/去重）
     // 工具这条路召回出来的也算「被想起过」，同一个台账，同一套晋升口径
     if (hits.length > 0) this.recordRecallHits(hits);
     /**
@@ -7209,12 +8135,14 @@ __b = hits.slice();
         const shortBlock = `刚给过同一条（${ids}），没有新增。一句话：`
           + `${String(first.text || '').slice(0, 40)}（${first.src?.file}:${first.src?.line}）`
           + String.fromCharCode(10) + '要再展开就加 detail=true，或者换个说法问。';
-        this.toolRecallCache.set(cacheKey, { at: Date.now(), block: shortBlock, count: hits.length });
-        return { block: shortBlock, count: hits.length, topScore: Number((hits[0] as { final?: number })?.final ?? 0) };
+        if (cacheable && this.recallDataRevision() === dataRev && this.recallPolicyRevision() === policyRev) {
+          this.toolRecallCache.set(cacheKey, { at: Date.now(), block: shortBlock, count: hits.length, matches });
+        }
+        return { block: shortBlock, count: hits.length, matches, topScore: Number(hits[0]?.final ?? 0) };
       }
       if (alreadyAll) block = '（这几条本轮已经给过你一次，下面是再贴一遍）' + String.fromCharCode(10) + block;
     }
-    return { block, count: hits.length, topScore: Number((hits[0] as { final?: number })?.final ?? 0) };
+    return { block, count: hits.length, matches, topScore: Number(hits[0]?.final ?? 0) };
   }
 
   /**
@@ -7288,7 +8216,7 @@ __b = hits.slice();
    * 配合下面的确定性排序（分数 → 时间 → id），做到**连问 8 次完全一致**。
    * 代价：同一个查询在 10 分钟窗口内看不到"刚刚新入库"的记忆（换句话问就会重新检索）。
    */
-  private toolRecallCache = new Map<string, { at: number; block: string; count: number }>();
+  private toolRecallCache = new Map<string, { at: number; block: string; count: number; matches: Entry[] }>();
 
   /**
    * 2026-10-30 修复（M-2）：从她自己的发送记录里取**收件人**。
@@ -7372,54 +8300,6 @@ __b = hits.slice();
    * 归一化后已存在的说法不重复写（交给 aliasAppend 合并到同一行）。
    * 自动挂的行会标「（入库自动）」，她翻本子能一眼看出哪些是机器挂的。
    */
-  /**
-   * 按识海句柄取正文（2026-11-04 主人/桌宠定：别名指到识海点时，必须能把内容端出来）。
-   *
-   * 为什么直接扫 journal：句柄是写进 journal 的 `{op:'add', m:{handle,...}}`，
-   * 而 loadPoints() 只读当前 profile；历史点可能落在别的 profile 里。
-   * 返回 null 表示"这个句柄在这台机器上确实没有"——那就如实说没有，不装。
-   */
-  private pointByHandle(handle: string): { handle: string; text: string; kind: string; provenance: string } | null {
-    const want = String(handle ?? '').replace(/^#/, '').trim();
-    if (!want) return null;
-    const memDir = String(this.opts.cfg.memory?.dir ?? '').trim();
-    if (!memDir) return null;
-    const base = join(memDir, 'shihai');
-    // 真实布局是 shihai/profiles/<profile>/journal.jsonl（这里以前只找 shihai/<profile>/journal.jsonl → 永远读不到）
-    const root = existsSync(join(base, 'profiles')) ? join(base, 'profiles') : base;
-    let profiles: string[] = [];
-    try {
-      profiles = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
-    } catch {
-      return null;
-    }
-    for (const pf of profiles) {
-      const f = join(root, pf, 'journal.jsonl');
-      if (!existsSync(f)) continue;
-      let lines: string[] = [];
-      try {
-        lines = readFileSync(f, 'utf8').split(String.fromCharCode(10));
-      } catch {
-        continue;
-      }
-      for (const ln of lines) {
-        if (!ln.includes(want)) continue;
-        let o: { op?: string; m?: { handle?: string; text?: string; gist?: string; kind?: string; provenance?: string } };
-        try {
-          o = JSON.parse(String(ln).trim()) as typeof o;
-        } catch {
-          continue;
-        }
-        const m = o?.m;
-        if (!m || String(m.handle ?? '') !== want) continue;
-        const text = String(m.text || m.gist || '').trim();
-        if (!text) continue;
-        return { handle: want, text, kind: String(m.kind ?? ''), provenance: String(m.provenance ?? '') };
-      }
-    }
-    return null;
-  }
-
   private autoAliasForNew(res: { added: number; entries: Entry[] }): number {
     if (!res || !res.added || !Array.isArray(res.entries)) return 0;
     const addedList = res.entries.slice(res.entries.length - res.added) as Array<Entry & { tags?: string[] }>;
@@ -7602,29 +8482,24 @@ __b = hits.slice();
    */
   private lookupByIds(ids: string[]): Entry[] {
     if (!ids.length) return [];
-    const want = new Set(ids.map(String));
-    const out: Entry[] = [];
+    const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
+    if (!dir) return [];
     try {
-      for (const e of this.memoryEntries()) {
-        if (want.has(String(e.id))) out.push(e);
-      }
+      return withFileSetBarrier(dir, () => {
+        const want = new Set(ids.map(String));
+        const current = this.memoryEntries().filter(entry => want.has(entry.id));
+        for (const entry of current) want.delete(entry.id);
+        const hot = uniqueRecallEntries(current);
+        if (!want.size) return hot;
+        try {
+          return hot.concat(uniqueRecallEntries(loadCold(dir).filter(entry => want.has(entry.id))));
+        } catch {
+          return hot;
+        }
+      });
     } catch {
-      /* 热库读不出来就算了 */
+      return [];
     }
-    if (out.length >= ids.length) return out;
-    const got = new Set(out.map((e) => String(e.id)));
-    const still = [...want].filter((id) => !got.has(id));
-    if (!still.length) return out;
-    try {
-      const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
-      if (!dir) return out;
-      for (const e of loadCold(dir)) {
-        if (still.includes(String(e.id))) out.push(e);
-      }
-    } catch {
-      /* 冷库坏/不存在 → 只给热库那部分 */
-    }
-    return out;
   }
 
   private hookAnchors(): string[] {
@@ -7725,20 +8600,32 @@ __b = hits.slice();
    * 2026-10-30（L-1）把冷库条目并进命中（**只在锚点/专有名词字面命中时才会被调用**）。
    * 冷库条目的 `score` 已经 ×0.6、最多 3 条、跨场子不带正文（模块里做的，这里不再放宽）。
    */
+  private coldAnchorsFor(query: string): string[] {
+    if (this.opts.cfg.memory?.recall?.coldLookup === false) return [];
+    return this.hookAnchors().filter(anchor => anchor && query.includes(anchor));
+  }
+
+  private readColdRecall(args: Parameters<typeof coldRecall>[0]): ReturnType<typeof coldRecall> {
+    return coldRecall(args);
+  }
+
   private coldHitsFor(q: string, hotHits: Hit[], chat: string, throttleMs: number): Hit[] {
     const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
-    if (!dir || this.opts.cfg.memory?.recall?.coldLookup === false) return [];
-    const anchors = this.hookAnchors();
-    const hitAnchors = anchors.filter((a) => a && q.includes(a));
+    if (!dir) return [];
+    const hitAnchors = this.coldAnchorsFor(q);
     // 新口径：**没有锚点/专有名词字面命中 → 永不翻冷库**（"上次"这类语义回指不许单独触发）
     if (!hitAnchors.length) return [];
+    const cacheKey = JSON.stringify({ dir, q, chat, owner: this.ownerQq(), anchors: hitAnchors, hot: hotHits.map(h => Number((h as Hit & { final?: number }).final) || 0), throttleMs });
+    const cached = this.coldRecallCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 1200) return cached.hits;
     let res;
     try {
-      res = coldRecall({
+      res = this.readColdRecall({
         text: q,
         hotHits: hotHits.map((h) => ({ final: Number((h as Hit & { final?: number }).final) || 0 })),
         memDir: dir,
         chat: chat || undefined,
+        ownerQq: this.ownerQq(),
         alias: this.chatAlias ?? undefined,
         anchors: hitAnchors,
         lastColdAt: throttleMs > 0 ? this.lastColdLookupAt : 0,
@@ -7755,7 +8642,7 @@ __b = hits.slice();
     this.lastColdLookupAt = Date.now();
     this.runCounters.coldLookups += 1;
     this.host?.log.info(`[鱼脑·冷库] 翻库原因：${res.reason}（命中 ${res.items.length} 条，读分片 ${res.shardsRead} 个）`);
-    return res.items.map((it) => ({
+    const converted = res.items.map((it) => ({
       id: String(it.id),
       text: it.crossChat ? `（跨场子·不搬原句）${String(it.chat || '')}` : String(it.text || ''),
       region: 'cold',
@@ -7778,6 +8665,9 @@ __b = hits.slice();
       final: 0.9,
       ...(it.crossChat ? { crossChat: true } : {}),
     } as Hit));
+    this.coldRecallCache.set(cacheKey, { at: Date.now(), hits: converted });
+    if (this.coldRecallCache.size > 128) this.coldRecallCache.delete(this.coldRecallCache.keys().next().value as string);
+    return converted;
   }
 
   /** 场子状态目录：`workspace/state/`（**不放 memory/** —— 免得被当成记忆进召回池）。 */
@@ -7814,6 +8704,7 @@ __b = hits.slice();
    * 触发：同一场子 12 分钟没写过，或该场子又攒了 10 条消息（`archiveTick` 里调）。
    */
   private async writeStateCard(scopeKey: string): Promise<void> {
+    const epoch = this.timerEpoch;
     if (!scopeKey) return;
     if (this.opts.cfg.brain?.stateCard?.enabled === false) return;
     const rec = this.recentPeople.get(scopeKey);
@@ -7846,12 +8737,15 @@ __b = hits.slice();
     if (text.length > 200) text = `${text.slice(0, 197)}…`;
     try {
       await mkdir(dir, { recursive: true });
+      if (epoch !== this.timerEpoch) return;
       await writeFile(join(dir, `${scopeKey}.md`), text, 'utf8');
+      if (epoch !== this.timerEpoch) return;
       this.stateCardWritten.set(scopeKey, { at: now, count: rec.people.length });
       this.stateCardWrites += 1;
       this.stateCardCache = null;
       this.host?.log.debug?.(`[鱼脑·状态卡] 写入 ${scopeKey}.md（第 ${this.stateCardWrites} 次，${text.length} 字）`);
     } catch (err) {
+      if (epoch !== this.timerEpoch) return;
       this.host?.log.debug?.(`[鱼脑·状态卡] 写入失败（不影响召回）：${(err as Error).message}`);
     }
   }
@@ -8016,876 +8910,12 @@ __b = hits.slice();
    * 做法：读 entries.jsonl 原文 → 丢掉 id 命中冷库的行 → **先备份**再原子写回。
    */
   private async pruneHotDuplicatesOfCold(dir: string, entriesFile: string, cold: { ids: Set<string> }): Promise<number> {
-    if (!cold.ids.size) return 0;
-    let raw = '';
-    try {
-      raw = await readFile(entriesFile, 'utf8');
-    } catch {
-      return 0;
-    }
-    const lines = raw.split('\n');
-    const keep: string[] = [];
-    const removed: string[] = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let e: { id?: string } | null = null;
-      try {
-        e = JSON.parse(line) as { id?: string };
-      } catch {
-        keep.push(line); // 坏行原样留着，别顺手毁数据
-        continue;
-      }
-      const id = String(e?.id ?? '');
-      if (id && cold.ids.has(id)) {
-        removed.push(id);
-        continue;
-      }
-      keep.push(line);
-    }
-    if (!removed.length) return 0;
-    // 备份（一次性、带时间戳，可整份回滚）
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
-    const backup = `${entriesFile}.bak-${stamp}-colddedupe`;
-    try {
-      await copyFile(entriesFile, backup);
-    } catch (err) {
-      this.host?.log.warn(`[鱼脑·入库] 冷库剔重：备份失败 → 本轮不剔（宁可不做，也不冒险改库）：${(err as Error).message}`);
-      return 0;
-    }
-    writeTextAtomic(entriesFile, keep.join('\n') + '\n');
-    // 2026-10-30（D-1）改过热库后刷一下 `memory/` 侧的冷库快照缓存（他们那边也会在迁移后调）
-    try {
-      invalidateColdCache(dir);
-    } catch {
-      /* 刷不了就算了，5 分钟后自己过期 */
-    }
-    this.memoryCache = null;
-    this.host?.log.info(
-      `[鱼脑·入库] 冷库已有 → 从热库剔除 ${removed.length} 条（备份 ${basename(backup)}）；热库剩 ${keep.length} 条`
-    );
-    return removed.length;
+    // Same ID is not proof of equal contents. Without a shared cold/hot commit
+    // protocol, deletion can discard a correction or race a cold-file update.
+    if (cold.ids.size) this.host?.log.warn('COLD_TRANSACTION_UNAVAILABLE: 暂停热库剔重，保留热库条目');
+    return 0;
   }
 
-  /**
-   * 2026-10-30（面板）**数据面**：`stats` 每个数字都能追到源文件，拿不到的给 null（UI 显示"未启用"）。
-   *   · archivePerMin → `memory/<今天>/*.md` 里最近 60 分钟的行数 ÷ 60
-   *   · ingestToday   → `entries.jsonl` 里 t 是今天的条数（= this.memTodayAdded）
-   *   · recallCount / recallHitRate → `retrieve.jsonl` 最后 300 行
-   *   · coldLookups / injectChars → 本次运行计数（跑面板时 Coo 还没重启就看得见）
-   *   · consolidateAt → `.maintain-state.json` 的 lastConsolidateAt
-   *   · sunkCount → entries 里 hot === false 的条数
-   *   · vecCoverage → 向量层还没上线 → null（不是 0）
-   */
-  statusPayload(): {
-    at: string;
-    stats: Record<string, number | string | null>;
-    memoryPoints: Array<{ id: string; t: string; region: string; valence: number; scored: boolean; imp: number; chat: string; hits: number; lastHitAt: string; text: string; src: string }>;
-    /** 体检人话摘要（health.ts 的 renderHealth；失败时为空串） */
-    health: string;
-  } {
-    const cfg = this.opts.cfg;
-    const dir = String(cfg.memory?.dir ?? '').trim();
-    const stats: Record<string, number | string | null> = {};
-    let points: Array<{ id: string; t: string; region: string; valence: number; scored: boolean; imp: number; chat: string; hits: number; lastHitAt: string; text: string; src: string }> = [];
-    let entries: Entry[] = [];
-    try {
-      entries = this.memoryEntries();
-    } catch {
-      entries = [];
-    }
-
-    // ① 归档条数/分钟：今天每份 md 的最后 60 分钟行数
-    try {
-      const now = new Date();
-      const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const dayDir = join(dir, day);
-      let lines = 0;
-      if (existsSync(dayDir)) {
-        const cutoff = new Date(now.getTime() - 60 * 60 * 1000);
-        const p2 = (n: number) => String(n).padStart(2, '0');
-        const cut = `${p2(cutoff.getHours())}:${p2(cutoff.getMinutes())}:${p2(cutoff.getSeconds())}`;
-        for (const f of readdirSync(dayDir)) {
-          if (!f.endsWith('.md')) continue;
-          const txt = readFileSync(join(dayDir, f), 'utf8');
-          for (const line of txt.split(/\r?\n/)) {
-            const m = /^- (\d{2}:\d{2}:\d{2})/.exec(line);
-            if (m && m[1] >= cut) lines += 1;
-          }
-        }
-      }
-      stats.archivePerMin = Number((lines / 60).toFixed(2));
-      stats.archiveHour = lines;
-    } catch {
-      stats.archivePerMin = null;
-    }
-
-    // ② 今天入库条数 / 下沉条数
-    // 今天入库：直接数 entries（`memTodayAdded` 只有跑过 ingest 才有值，面板不能等它）
-    try {
-      const now = new Date();
-      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      stats.ingestToday = entries.filter((e) => !e.invalid && String(e.t || '').slice(0, 10) === today).length;
-    } catch {
-      stats.ingestToday = null;
-    }
-    try {
-      stats.sunkCount = entries.filter((e) => (e as Entry & { hot?: boolean }).hot === false).length;
-    } catch {
-      stats.sunkCount = null;
-    }
-
-    // ③ 召回次数 / 命中率（retrieve.jsonl 最后 300 行）
-    try {
-      const f = this.retrieveLogFile();
-      if (existsSync(f)) {
-        const rows = readFileSync(f, 'utf8').split(/\r?\n/).filter((l) => l.trim()).slice(-300).map((l) => {
-          try {
-            return JSON.parse(l) as { injected?: boolean; trigger?: string; hits?: unknown[] };
-          } catch {
-            return null;
-          }
-        }).filter(Boolean) as Array<{ injected?: boolean; trigger?: string; hits?: unknown[] }>;
-        const auto = rows.filter((r) => String(r.trigger ?? '') === 'auto');
-        stats.recallCount = auto.length;
-        stats.recallHitRate = auto.length ? Number(((auto.filter((r) => r.injected).length / auto.length) * 100).toFixed(1)) : null;
-        stats.recallSample = rows.length;
-      } else {
-        stats.recallCount = null;
-        stats.recallHitRate = null;
-      }
-    } catch {
-      stats.recallCount = null;
-      stats.recallHitRate = null;
-    }
-
-    // ④ 本次运行计数（面板上标"本次运行"）
-    stats.coldLookups = this.runCounters.coldLookups;
-    stats.injectChars = this.runCounters.injectChars;
-    stats.bm25Fallback = this.recallEmptyCount; // 空手次数（命中 0 的那批 = BM25 没兜住）
-    stats.archiveRun = this.runCounters.archiveLines;
-
-    // ⑤ 巩固时间 / 待确认数 / 向量覆盖率
-    try {
-      const st = loadMaintainState(dir) as { lastConsolidateAt?: string } | null;
-      stats.consolidateAt = st?.lastConsolidateAt ?? null;
-    } catch {
-      stats.consolidateAt = null;
-    }
-    const pending = this.pendingItems();
-    stats.pendingCount = pending.filter((x) => x.state !== 'done').length;
-    stats.vecCoverage = null; // 向量层未上线 → UI 显示"未启用"（不是 0）
-    stats.silenceLevel = this.lastSilenceLevel;                    // shadow 判定档（0~3），null=还没跑过
-    stats.silenceUnanswered = this.lastSilenceUnanswered;
-
-    // ⑥ 记忆点（热库前 300 条，按 imp → weight 排）；情绪从 sidecar 里 join
-    const emo = (() => {
-      try {
-        return this.emotions(dir).map;
-      } catch {
-        return new Map<string, { v: number; a: number; why: string }>();
-      }
-    })();
-    try {
-      points = (() => {
-        try {
-          return loadEntries(join(dir, 'entries.jsonl'));
-        } catch {
-          return [] as Entry[];
-        }
-      })()
-        .filter((e) => !e.invalid && !(e as Entry & { hidden?: boolean }).hidden && (e as Entry & { hot?: boolean }).hot !== false)
-        .sort((a, b) => (Number((b as Entry & { imp?: number }).imp ?? b.weight ?? 0) - Number((a as Entry & { imp?: number }).imp ?? a.weight ?? 0)))
-        .slice(0, 300)
-        .map((e) => ({
-          id: String(e.id),
-          t: String(e.t || ''),
-          // 2026-10-30（面板 ①）：脑区就用我们真实的 region（fact/relation/episode/flash/preference/self/habit）
-          region: String(e.region || 'unknown'),
-          // 情绪只认 sidecar；没算过的给 scored:false（前端显示灰 + 「未算」，不当 0）
-          valence: emo.get(String(e.id))?.v ?? 0,
-          scored: emo.has(String(e.id)),
-          imp: Number((e as Entry & { imp?: number }).imp ?? e.weight ?? 0),
-          chat: String(e.src?.chat || ''),
-          hits: Number((e as Entry & { hits?: number }).hits ?? 0),
-          lastHitAt: String((e as Entry & { lastHitAt?: string }).lastHitAt || ''),
-          text: String(e.text || '').slice(0, 80),
-          src: `${String(e.src?.file || '')}:${Number(e.src?.line || 0)}`,
-        }));
-    } catch {
-      points = [];
-    }
-    /**
-     * 2026-10-30（面板 ①）**把"空"变成可解释**：
-     *   · `regions`：按真实 region 计数（不是套杏仁核/颞叶那些词）；
-     *   · `valence`：只统计**真的算过**的条数（valance !== 0 或带 emotion 字段）。
-     *     实测生产库 valence 全是 0 → 图例必须写「情绪值未计算（0 / N）」，**不许假装成"平静"**。
-     */
-    try {
-      const reg = new Map<string, number>();
-      let vComputed = 0;
-      let vTotal = 0;
-      for (const e of entries) {
-        if (e.invalid) continue;
-        vTotal += 1;
-        const r = String(e.region || 'unknown');
-        reg.set(r, (reg.get(r) ?? 0) + 1);
-        const v = Number(e.valence ?? 0);
-        const hasEmotion = String((e as Entry & { emotion?: string }).emotion ?? '').trim().length > 0;
-        if (v !== 0 || hasEmotion) vComputed += 1;
-      }
-      stats.regions = [...reg.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(' · ');
-      /**
-       * 2026-10-30 修正：情绪分布**只从 sidecar 统计**（entries.valence 全 0，不能用）。
-       * 负/正/中性按符号分档：≤-0.05 负、≥0.05 正、其余中性。
-       */
-      let neg = 0;
-      let pos = 0;
-      let neu = 0;
-      for (const { v } of emo.values()) {
-        if (v <= -0.05) neg += 1;
-        else if (v >= 0.05) pos += 1;
-        else neu += 1;
-      }
-      stats.emoNegative = neg;
-      stats.emoPositive = pos;
-      stats.emoNeutral = neu;
-      stats.emoScored = emo.size;
-      stats.valenceComputed = emo.size; // 兼容老字段名
-      stats.valenceTotal = vTotal;
-    } catch {
-      stats.regions = null;
-      stats.valenceComputed = null;
-      stats.valenceTotal = null;
-    }
-    /**
-     * 2026-10-30（控制台 ①总览）**四张核心卡的数据**，每个都带来源字段说明（前端右下角"来源："用它）。
-     * 拿不到的一律 null（前端显示"未启用/未知"），绝不编。
-     */
-    try {
-      /**
-       * ⚠️ 2026-10-30 修复（口径）：`memoryEntries()` 是**合并池**（entries + notes + props + media + visual），
-       * 拿它数"记忆条数"会把 notes/命题/媒体一起算进去（实测 2233 → 报成 4187）。
-       * 面板上的"记忆"只认 `entries.jsonl` 原始行：总 / 有效 / 下沉 / 今日新增 分开写。
-       */
-      const entriesFile = join(dir, 'entries.jsonl');
-      const raw = (() => {
-        try {
-          return loadEntries(entriesFile);
-        } catch {
-          return [] as Entry[];
-        }
-      })();
-      const all = raw.length;
-      const valid = raw.filter((e) => !e.invalid && !(e as Entry & { hidden?: boolean }).hidden).length;
-      const hot = raw.filter(
-        (e) => !e.invalid && !(e as Entry & { hidden?: boolean }).hidden && (e as Entry & { hot?: boolean }).hot !== false,
-      ).length;
-      stats.invalidCount = raw.filter((e) => e.invalid).length;
-      stats.hiddenCount = raw.filter((e) => (e as Entry & { hidden?: boolean }).hidden).length;
-      // 今日新增：按行数（含 invalid，那是真实行数），另给"其中有效"
-      const todayKey = new Date().toISOString().slice(0, 10);
-      stats.todayRows = raw.filter((e) => String(e.t || '').slice(0, 10) === todayKey).length;
-      stats.todayValid = raw.filter(
-        (e) => String(e.t || '').slice(0, 10) === todayKey && !e.invalid && !(e as Entry & { hidden?: boolean }).hidden,
-      ).length;
-      /**
-       * **自检**：文件行数（独立数一遍，wc -l 同口径）vs 解析出来的条数。
-       * 不一致就在面板上打红标 —— 宁可把口径问题摊在界面上，也不静默显示错数。
-       */
-      let fileLines = 0;
-      try {
-        fileLines = readFileSync(entriesFile, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length;
-      } catch {
-        fileLines = -1;
-      }
-      stats.fileLines = fileLines;
-      stats.reconcile = fileLines < 0
-        ? '读不到文件'
-        : fileLines === raw.length
-          ? `一致（文件 ${fileLines} 行 / 解析 ${raw.length} 条）`
-          : `口径不一致（文件 ${fileLines} 行 / 解析 ${raw.length} 条）`;
-      stats.reconcileOk = fileLines >= 0 && fileLines === raw.length;
-      let cold = 0;
-      try {
-        cold = loadColdIndex(dir).reduce((n, x) => n + Number(x.count || 0), 0);
-      } catch {
-        cold = 0;
-      }
-      stats.hotCount = hot;
-      stats.coldCount = cold;
-      stats.validCount = valid;
-      stats.allCount = all;
-
-      // 容量：软线 + 水位（%）
-      let softLine = 8000;
-      try {
-        const cap = (cfg.memory as { capacity?: { softLine?: number; maxNodes?: number } } | undefined)?.capacity;
-        softLine = Number(cap?.softLine ?? cap?.maxNodes ?? softLine) || softLine;
-      } catch {
-        softLine = 8000;
-      }
-      stats.softLine = softLine;
-      stats.capUsedPct = softLine > 0 ? Number(((hot / softLine) * 100).toFixed(1)) : null;
-      // 预计几天触线：用今天的入库速度推（今天至少 1 条才有意义）
-      const todayAdded = Number(stats.ingestToday) || 0;
-      stats.etaDays = todayAdded > 0 && hot < softLine ? Number(((softLine - hot) / todayAdded).toFixed(1)) : null;
-
-      // 召回（今日）：从 retrieve.jsonl 取今天的 auto 行
-      try {
-        const f = this.retrieveLogFile();
-        const today = new Date().toISOString().slice(0, 10);
-        const rows = existsSync(f)
-          ? readFileSync(f, 'utf8').split(/\r?\n/).filter((l) => l.trim() && l.includes(today)).map((l) => {
-            try {
-              return JSON.parse(l) as { injected?: boolean; ms?: number; hits?: unknown[]; trigger?: string };
-            } catch {
-              return null;
-            }
-          }).filter(Boolean) as Array<{ injected?: boolean; ms?: number; hits?: unknown[]; trigger?: string }>
-          : [];
-        const auto = rows.filter((r) => String(r.trigger ?? '') === 'auto');
-        stats.recallToday = auto.length;
-        stats.recallTodayHitRate = auto.length ? Number(((auto.filter((r) => r.injected).length / auto.length) * 100).toFixed(1)) : null;
-        stats.recallEmpty = auto.filter((r) => !(r.hits && r.hits.length)).length;
-        const ms = auto.map((r) => Number(r.ms) || 0).filter((x) => x > 0);
-        stats.recallAvgMs = ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : null;
-      } catch {
-        stats.recallToday = null;
-        stats.recallTodayHitRate = null;
-        stats.recallEmpty = null;
-        stats.recallAvgMs = null;
-      }
-
-      // 管线：最后落盘时间（今天归档最后一行）+ 归档倒计时
-      try {
-        const now = new Date();
-        const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        const dayDir = join(dir, day);
-        let lastLine = '';
-        if (existsSync(dayDir)) {
-          for (const f of readdirSync(dayDir)) {
-            if (!f.endsWith('.md')) continue;
-            const lines = readFileSync(join(dayDir, f), 'utf8').trimEnd().split(/\r?\n/);
-            for (let i = lines.length - 1; i >= 0; i -= 1) {
-              const m = /^- (\d{2}:\d{2}:\d{2})/.exec(lines[i]);
-              if (m) {
-                if (!lastLine || m[1] > lastLine) lastLine = m[1];
-                break;
-              }
-            }
-          }
-        }
-        stats.lastFlushAt = lastLine || null;
-        const intervalSec = Number((cfg.memory as { intervalSec?: number } | undefined)?.intervalSec ?? 120) || 120;
-        const sinceLast = this.lastIngestAt ? (Date.now() - this.lastIngestAt) / 1000 : null;
-        stats.archiveCountdownSec = sinceLast === null ? intervalSec : Math.max(0, Math.round(intervalSec - sinceLast));
-      } catch {
-        stats.lastFlushAt = null;
-        stats.archiveCountdownSec = null;
-      }
-
-      // 巩固下次：上次 + 间隔（默认 30 分钟）
-      try {
-        const st = loadMaintainState(dir) as { lastConsolidateAt?: string } | null;
-        const lastIso = st?.lastConsolidateAt;
-        const everyMin = 30;
-        stats.nextConsolidateAt = lastIso
-          ? new Date(Date.parse(lastIso) + everyMin * 60000).toISOString()
-          : null;
-      } catch {
-        stats.nextConsolidateAt = null;
-      }
-    } catch {
-      /* 总览缺字段就缺，前端显示"未知" */
-    }
-    // 2026-10-31（Lead：接线死代码）：health.ts 接进面板（60 秒缓存，失败只降级）
-    let health = '';
-    try {
-      health = this.healthBlock().text;
-    } catch {
-      health = '';
-    }
-    return { at: new Date().toISOString(), stats, memoryPoints: points, health };
-  }
-
-  /**
-   * 2026-10-30（面板 ③）**待确认清单**：只列真实存在、需要人拍板的事。
-   * 每条都带 `state`：`waiting`（等人）/ `blocked`（缺前置）/ `done`。
-   */
-  pendingItems(): Array<{ id: string; title: string; detail: string; advice: string; state: 'waiting' | 'blocked' | 'done'; action: string }> {
-    const cfg = this.opts.cfg;
-    const items: Array<{ id: string; title: string; detail: string; advice: string; state: 'waiting' | 'blocked' | 'done'; action: string }> = [];
-    // ① 两个前缀占位符（代码侧已就绪、模板还没引用）
-    let envHasPlaceholders = false;
-    try {
-      const env = readFileSync(ENV_PROMPT_FILE, 'utf8');
-      envHasPlaceholders = env.includes('{{' + 'fishtools.stateCard}}') && env.includes('{{' + 'fishtools.resumeLine}}');
-    } catch {
-      envHasPlaceholders = false;
-    }
-    items.push({
-      id: 'env-placeholders',
-      title: '两个前缀占位符还没接（场子状态卡 / 接续摘要）',
-      detail: '代码侧已完成并休眠：`fishtools.stateCard`（≤200 字）、`fishtools.resumeLine`（≤60 字）都在 envPromptVars 里算好了，'
-        + '但 `ENV_PROMPT.md` 里没有对应的占位符，所以**前缀零变化、成本 0**。',
-      advice: envHasPlaceholders
-        ? '已经接上了（模板里有两个占位符）。'
-        : '建议接：加两行 `{{fishtools.stateCard}}` / `{{fishtools.resumeLine}}` 即可，代价 ≤260 字前缀。',
-      state: envHasPlaceholders ? 'done' : 'waiting',
-      action: 'env',
-    });
-    // ② evict / 下沉名单待批（keepDays 那个方案 B）
-    items.push({
-      id: 'evict-list',
-      title: 'evict（按天数淘汰）名单待批',
-      detail: '容量 A 方案已上线（`hot=false` 下沉、可回捞）；**B 方案 keepDays 没动**，'
-        + '因为会真的删/搬走老条目，要你先看名单。',
-      advice: '建议先看一遍"如果按 90 天淘汰，会动哪些会话/多少条"，再决定动不动。',
-      state: 'waiting',
-      action: 'evict',
-    });
-    // ③ 分库是否再迁
-    let coldCount: number | null = null;
-    let hotCount: number | null = null;
-    try {
-      hotCount = this.memoryEntries().filter((e) => (e as Entry & { hot?: boolean }).hot !== false).length;
-      const idx = loadColdIndex(String(cfg.memory?.dir ?? ''));
-      coldCount = idx.reduce((n, x) => n + Number(x.count || 0), 0);
-    } catch {
-      coldCount = null;
-    }
-    items.push({
-      id: 'splitdb-again',
-      title: '分库要不要再迁一次',
-      detail: `当前：热 ${hotCount ?? '?'} 条 / 冷 ${coldCount ?? '?'} 条。`
-        + '上次迁移后出现过"热库被灌回来"的事故（已修：冷库感知判重 + 同源去重），现在再迁才是安全的。',
-      advice: '建议等这轮重启后观察 1 天（热库不再涨）再迁；迁完记得 `invalidateColdCache`。',
-      state: 'waiting',
-      action: 'splitdb',
-    });
-    return items;
-  }
-
-  /**
-   * 2026-10-30（V-1）**向量召回接线的唯一入口**。
-   * 规则（照 Lead 的硬要求）：
-   *   · 开关关 / `embedAvailable()` 不可用 / 查询向量算不出 / 向量库为空 → 返回 `undefined`，
-   *     调用方就**什么都不传** → 与纯 BM25 完全一致；
-   *   · 任何异常都吞掉（向量是增强，不是必需），但**打一行 debug 说明原因**（不静默）；
-   *   · `embedAvailable()` 自带 30s 缓存（memory/embed.ts），不会每次探 300ms。
-   */
-
-  /**
-   * 2026-10-30（面板 ④）能力自检：每条**真跑一次**，失败给真实原因。
-   * kind: bm25 | alias | vec | cold | dedupe | ingest
-   */
-  async selfTest(kind: string): Promise<{ ok: boolean; ms: number; detail: string }> {
-    const cfg = this.opts.cfg;
-    const dir = String(cfg.memory?.dir ?? '').trim();
-    const t0 = Date.now();
-    const done = (ok: boolean, detail: string) => ({ ok, ms: Date.now() - t0, detail });
-    try {
-      if (kind === 'bm25') {
-        const entries = this.memoryEntries();
-        if (!entries.length) return done(false, '热库是空的（entries.jsonl 还没有条目）');
-        const q = '状态卡 心情';
-        const index = this.indexFor(entries, { fresh: true });
-        const rr = recallReranked(entries, q, { index, poolTopK: 12, covMin: 0.1, cap: 5, stripEcho: false });
-        return done(rr.hits.length > 0, `「${q}」命中 ${rr.hits.length} 条（池 ${rr.poolSize}）`);
-      }
-      if (kind === 'alias') {
-        const names = [...(this.chatAlias?.keys() ?? [])];
-        if (!names.length) return done(false, '别名表是空的（还没学到群名/昵称）');
-        const sample = String(names[0]);
-        const addr = this.chatAlias?.get(sample) ?? '';
-        return done(!!addr, `别名 ${names.length} 个；样本「${sample}」→ ${String(addr) || '（解析为空）'}`);
-      }
-      if (kind === 'cold') {
-        let coldCount = 0;
-        try {
-          coldCount = loadColdIndex(dir).reduce((n, x) => n + Number(x.count || 0), 0);
-        } catch {
-          coldCount = 0;
-        }
-        if (!coldCount) return done(true, '冷库是空的（还没分过库）');
-        const hit = coldContains({ memDir: dir, ids: ['__selftest__'], fingerprints: [] });
-        return done(true, `冷库 ${coldCount} 条；本次探针命中 ${hit.ids.length} 条（无锚点 → 平时不会翻）`);
-      }
-      if (kind === 'dedupe') {
-        const entries = this.memoryEntries().filter((e) => !e.invalid);
-        if (entries.length < 2) return done(false, '条目太少，测不了去重');
-        const sample = entries.slice(-12).map((e) => ({
-          id: String(e.id), text: String(e.text || ''), region: String(e.region || ''),
-          src: { file: String(e.src?.file || ''), line: Number(e.src?.line || 0) },
-          final: 0.5, t: String(e.t || ''),
-        })) as unknown as Hit[];
-        const after = this.dedupeSameOrigin(sample);
-        return done(true, `去重前 ${sample.length} → 后 ${after.length}（样本：最近 12 条）`);
-      }
-      if (kind === 'ingest') {
-        const now = new Date();
-        const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        const dayDir = join(dir, day);
-        let lastLine = '';
-        let files = 0;
-        try {
-          files = readdirSync(dayDir).filter((f) => f.endsWith('.md')).length;
-          for (const f of readdirSync(dayDir)) {
-            if (!f.endsWith('.md')) continue;
-            const txt = readFileSync(join(dayDir, f), 'utf8').trimEnd().split(/\r?\n/);
-            for (let i = txt.length - 1; i >= 0; i -= 1) {
-              const m = /^- (\d{2}:\d{2}:\d{2})/.exec(txt[i]);
-              if (m) {
-                if (!lastLine || m[1] > lastLine) lastLine = m[1];
-                break;
-              }
-            }
-          }
-        } catch {
-          /* 今天还没有归档文件 */
-        }
-        const today = this.statusPayload().stats.ingestToday;
-        if (!files) return done(false, `今天还没有归档文件（${day}）`);
-        return done(!!lastLine, `今天 ${files} 份归档；最后一行 ${lastLine || '(暂无)'}；今日入库 ${today ?? '?'} 条`);
-      }
-      return done(false, `未知自检项：${kind}`);
-    } catch (err) {
-      return done(false, `自检异常：${(err as Error).message}`);
-    }
-  }
-
-  /**
-   * 2026-10-30（控制台 ②在场）**把这一轮真实注入的前缀摊开**，每块给出真实字数与开关状态。
-   * 只读 `envPromptVars()` + `ENV_PROMPT.md` 的占位符情况 —— 没有引用就等于没注入（`enabled:false`）。
-   */
-  presenceBlocks(): Array<{ id: string; title: string; chars: number; enabled: boolean; text: string; source: string; hint: string }> {
-    let env = '';
-    try {
-      env = readFileSync(ENV_PROMPT_FILE, 'utf8');
-    } catch {
-      env = '';
-    }
-    const vars = (() => {
-      try {
-        return this.envPromptVars() as Record<string, unknown>;
-      } catch {
-        return {} as Record<string, unknown>;
-      }
-    })();
-    const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
-    const referenced = (name: string) => env.includes('{{' + name + '}}');
-    const pick = (name: string): string => {
-      const v = vars[name];
-      return typeof v === 'string' ? v : '';
-    };
-    const blocks: Array<{ id: string; title: string; chars: number; enabled: boolean; text: string; source: string; hint: string }> = [];
-
-    // 铁律（memory/rules.md，直接进前缀的那份）
-    let rules = '';
-    try {
-      rules = readFileSync(join(dir, 'rules.md'), 'utf8').trim();
-    } catch {
-      rules = '';
-    }
-    const rulesLines = rules ? rules.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#')).length : 0;
-    blocks.push({
-      id: 'rules',
-      title: `铁律 ${rulesLines} 条`,
-      chars: rules.length,
-      enabled: rules.length > 0,
-      text: rules,
-      source: 'memory/rules.md',
-      hint: rules ? '' : '规则文件是空的（还没有铁律）',
-    });
-
-    // 场子人物卡（含"悬着"那一行）
-    const cards = pick('fishtools.cards');
-    blocks.push({
-      id: 'cards',
-      title: cards ? `场子卡 ${cards.split('\n').filter((l) => l.trim()).length} 行` : '场子卡',
-      chars: cards.length,
-      enabled: referenced('fishtools.cards') && cards.length > 0,
-      text: cards,
-      source: 'fishtools.cards（人物卡，含"悬着没回"行）',
-      hint: referenced('fishtools.cards') ? (cards ? '' : '这一轮没有场子内容（没人在说话）') : '模板里没有占位符 → 不注入',
-    });
-
-    // 记忆注入（自动回想推上来的那几条）
-    const mem = pick('fishtools.memory');
-    blocks.push({
-      id: 'memory',
-      title: mem ? `记忆注入 ${(mem.match(/^\d+\) /gm) || []).length || '?'} 条` : '记忆注入',
-      chars: mem.length,
-      enabled: referenced('fishtools.memory') && mem.length > 0,
-      text: mem,
-      source: 'fishtools.memory（自动回想，retrieve.jsonl 有台账）',
-      hint: mem ? '' : '这一轮没有召回命中（或还没触发）',
-    });
-
-    // 场子状态卡 / 接续摘要（代码侧就绪但缺占位符 → 休眠）
-    for (const [id, name, title, src] of [
-      ['stateCard', 'fishtools.stateCard', '场子状态卡', 'workspace/state/<会话键>.md（≤200 字）'],
-      ['resumeLine', 'fishtools.resumeLine', '接续摘要', 'fishtools.resumeLine（≤60 字）'],
-    ] as Array<[string, string, string, string]>) {
-      const text = pick(name);
-      const has = referenced(name);
-      blocks.push({
-        id,
-        title,
-        chars: text.length,
-        enabled: has && text.length > 0,
-        text,
-        source: src,
-        hint: has ? (text ? '' : '当前没有内容（还没到条件）') : '**未启用：缺占位符**（代码侧已就绪，加 {{占位符}} 才生效）',
-      });
-    }
-
-    // 身份册 / 说话味道（有就列，都是真实变量）
-    const identity = pick('fishtools.identity');
-    blocks.push({
-      id: 'identity',
-      title: '认识的人',
-      chars: identity.length,
-      enabled: referenced('fishtools.identity') && identity.length > 0,
-      text: identity,
-      source: 'fishtools.identity（identityBook）',
-      hint: identity ? '' : '还没攒到人（或模板没引用）',
-    });
-    return blocks;
-  }
-
-  /**
-   * 2026-10-30（控制台 ①实时事件流）**只搬运真实记录**：
-   *   · `retrieve.jsonl` 的召回台账（时间/查询/命中数/耗时）
-   *   · 今天归档 md 的最后若干行（时间/谁/说了什么开头）
-   * 两者按时间归并，标明来源文件。**不生成任何假事件。**
-   */
-  eventTail(limit = 24): Array<{ at: string; kind: string; text: string; source: string }> {
-    const out: Array<{ at: string; kind: string; text: string; source: string; t: number }> = [];
-    const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
-    // ① 召回台账
-    try {
-      const f = this.retrieveLogFile();
-      if (existsSync(f)) {
-        for (const line of readFileSync(f, 'utf8').split(/\r?\n/).slice(-12)) {
-          if (!line.trim()) continue;
-          try {
-            const r = JSON.parse(line) as { at?: string; query?: string; ms?: number; hits?: unknown[]; injected?: boolean };
-            const t = Date.parse(String(r.at || '')) || 0;
-            if (!t) continue;
-            out.push({
-              at: String(r.at || ''),
-              t,
-              kind: r.injected ? '召回·命中' : '召回·空手',
-              text: `「${String(r.query || '').slice(0, 40)}」→ ${(r.hits || []).length} 条 · ${Number(r.ms) || 0}ms`,
-              source: 'memory/retrieve.jsonl',
-            });
-          } catch {
-            /* 坏行跳过 */
-          }
-        }
-      }
-    } catch {
-      /* 没有台账就算了 */
-    }
-    // ② 今日归档最后几行
-    try {
-      const now = new Date();
-      const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const dayDir = join(dir, day);
-      if (existsSync(dayDir)) {
-        const lines: Array<{ t: number; text: string; src: string }> = [];
-        for (const f of readdirSync(dayDir)) {
-          if (!f.endsWith('.md')) continue;
-          const rows = readFileSync(join(dayDir, f), 'utf8').trimEnd().split(/\r?\n/).slice(-6);
-          for (const row of rows) {
-            const m = /^- (\d{2}:\d{2}:\d{2}) \*\*(.+?)\*\*：(.*)$/.exec(row);
-            if (!m) continue;
-            const t = Date.parse(`${day}T${m[1]}`) || 0;
-            if (!t) continue;
-            lines.push({ t, text: `${m[2].slice(0, 12)}：${m[3].slice(0, 48)}`, src: `${day}/${f}` });
-          }
-        }
-        for (const l of lines.sort((a, b) => b.t - a.t).slice(0, 8)) {
-          out.push({ at: new Date(l.t).toISOString(), t: l.t, kind: '归档', text: l.text, source: `memory/${l.src}` });
-        }
-      }
-    } catch {
-      /* 今天没归档文件 */
-    }
-    return out
-      .sort((a, b) => b.t - a.t)
-      .slice(0, Math.max(1, Math.min(60, limit)))
-      .map(({ at, kind, text, source }) => ({ at, kind, text, source }));
-  }
-
-  /**
-   * 2026-10-30（简陋版「鱼脑 · 现状」）**一页数据面**：功能进度 + 数据总览 + 最后 20 条事件。
-   * 每行证据都必须能追到文件/日志；没接线的写"未接线"，拿不到的写"未启用"，**绝不编**。
-   */
-  async statusPage(): Promise<{
-    at: string;
-    capabilities: Array<{ name: string; state: string; evidence: string; tone: string }>;
-    overview: Array<{ k: string; v: string; source: string; tone?: string }>;
-    events: Array<{ at: string; kind: string; text: string; source: string }>;
-  }> {
-    const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
-    const payload = this.statusPayload();
-    const st = payload.stats as Record<string, number | string | null | boolean>;
-    const caps: Array<{ name: string; state: string; evidence: string; tone: string }> = [];
-
-    // ① 记忆入库
-    caps.push({
-      name: '记忆入库',
-      state: '已做',
-      evidence: `今日入库 ${st.todayRows ?? '?'} 条 · 最后落盘 ${st.lastFlushAt ?? '—'}`,
-      tone: 'ok',
-    });
-    // ② 归档解析（事件库 + 识别率：真跑最近 200 条）
-    let evTotal = 0;
-    let evParsed = 0;
-    try {
-      const host = this.host;
-      const latest = host ? host.store.latestCursor() : 0;
-      const evs = host ? (host.store.range({ fromCursor: Math.max(0, latest - 200), limit: 200 }) ?? []) : [];
-      for (const e of evs) {
-        if (!String(e.type ?? '').startsWith('qq.')) continue;
-        evTotal += 1;
-        if (parseQqLine(String(e.text ?? ''))) evParsed += 1;
-      }
-    } catch {
-      evTotal = 0;
-    }
-    caps.push({
-      name: '归档解析',
-      state: evTotal ? '已做' : '无可测样本',
-      evidence: evTotal ? `最近 ${evTotal} 条 QQ 事件识别 ${evParsed} 条（${Math.round((evParsed / evTotal) * 100)}%）` : '事件库里没有 QQ 消息样本',
-      tone: evTotal && evParsed === evTotal ? 'ok' : evTotal ? 'warn' : 'dim',
-    });
-    // ③ 冷热分库
-    caps.push({
-      name: '冷热分库',
-      state: Number(st.coldCount) > 0 ? '已做' : '未分库',
-      evidence: `热 ${st.allCount ?? '?'} / 冷 ${st.coldCount ?? '?'}` + (st.reconcileOk === true ? ' · 口径自检一致' : ' · 口径待查'),
-      tone: st.reconcileOk === true ? 'ok' : 'warn',
-    });
-    // ④ 同源去重（真跑一次）
-    let dedupeEv = '跑不了（条目太少）';
-    let dedupeOk = false;
-    try {
-      const raw = loadEntries(join(dir, 'entries.jsonl')).filter((e) => !e.invalid).slice(-12);
-      const sample = raw.map((e) => ({
-        id: String(e.id), text: String(e.text || ''), region: String(e.region || ''),
-        src: { file: String(e.src?.file || ''), line: Number(e.src?.line || 0) }, final: 0.5, t: String(e.t || ''),
-      })) as unknown as Hit[];
-      const after = this.dedupeSameOrigin(sample);
-      dedupeEv = `去重前 ${sample.length} → 后 ${after.length}（最近 12 条样本）`;
-      dedupeOk = sample.length > 0;
-    } catch {
-      dedupeEv = '去重自检异常';
-    }
-    caps.push({ name: '同源去重', state: dedupeOk ? '已做' : '异常', evidence: dedupeEv, tone: dedupeOk ? 'ok' : 'warn' });
-    // ⑤ 批注接检索
-    let annCount = 0;
-    try {
-      const f = join(dir, 'annotations.jsonl');
-      if (existsSync(f)) annCount = readFileSync(f, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length;
-    } catch {
-      annCount = 0;
-    }
-    caps.push({
-      name: '批注接检索',
-      state: this.opts.cfg.memory?.recall?.annotate === false ? '已关' : '已做',
-      evidence: `批注 ${annCount} 条（三字阈值、命中可提权）`,
-      tone: 'ok',
-    });
-    // ⑥ 情绪值（sidecar）
-    caps.push({
-      name: '情绪值',
-      state: Number(st.emoScored) > 0 ? '部分' : '未算',
-      evidence: `已算 ${st.emoScored ?? 0} 条（负 ${st.emoNegative ?? 0} / 正 ${st.emoPositive ?? 0} / 中 ${st.emoNeutral ?? 0}）· 待算 ${Number(st.valenceTotal ?? 0) - Number(st.emoScored ?? 0)}`,
-      tone: 'warn',
-    });
-    // ⑫ 发送拦截（串区应急）：本运行内拦下几次 + 看门狗检出的脏调用
-    const dirty = this.sendGuardWatch();
-    caps.push({
-      name: '发送拦截',
-      state: this.sendBlocked > 0 || dirty.dirty > 0 ? '有拦截' : '正常',
-      evidence: `本运行拦下 ${this.sendBlocked} 次；看门狗检出脏工具调用 ${dirty.dirty} 条`
-        + (dirty.dirty > 0 ? '（to 丢失/正文混进协议参数 → provider 解析崩坏）' : ''),
-      tone: this.sendBlocked > 0 || dirty.dirty > 0 ? 'warn' : 'ok',
-    });
-    // ⑬ 识海指针（映射表；对账口径 = wc -l memory/shihai-map.jsonl）
-    const shihaiCount = this.shihaiMapCount();
-    caps.push({
-      name: '识海指针',
-      state: shihaiCount > 0 ? '已接' : '未接线',
-      evidence: shihaiCount > 0
-        ? `映射表 ${shihaiCount} 条（memory/shihai-map.jsonl）`
-        : '映射表 0 条 —— 工具 `fish_shihai(action="link")` 已就绪，等她自己写识海点时用',
-      tone: shihaiCount > 0 ? 'ok' : 'dim',
-    });
-    // ⑧⑨ 两个占位符
-    let env = '';
-    try {
-      env = readFileSync(ENV_PROMPT_FILE, 'utf8');
-    } catch {
-      env = '';
-    }
-    for (const [name, key] of [['场子状态卡', 'fishtools.stateCard'], ['接续摘要', 'fishtools.resumeLine']] as Array<[string, string]>) {
-      const has = env.includes('{{' + key + '}}');
-      caps.push({
-        name,
-        state: has ? '已接' : '未启用',
-        evidence: has ? '模板已引用' : `缺 {{${key}}} 占位符（代码侧就绪）`,
-        tone: has ? 'ok' : 'dim',
-      });
-    }
-    // ⑩ evict
-    caps.push({
-      name: 'evict 淘汰',
-      state: '未接线',
-      evidence: 'dry-run 已备（库太年轻，按 90 天口径标废 0 条）',
-      tone: 'dim',
-    });
-    // ⑪ silence
-    caps.push({
-      name: 'silence',
-      state: '未接线',
-      evidence: this.lastSilenceLevel === null
-        ? 'shadow 模式（只记日志，还没跑过）'
-        : `shadow 模式 · 最近判定 level ${this.lastSilenceLevel}（连续没回 ${this.lastSilenceUnanswered} 轮）`,
-      tone: 'dim',
-    });
-
-    // 数据总览
-    const pct = Number(st.capUsedPct) || 0;
-    const overview: Array<{ k: string; v: string; source: string; tone?: string }> = [
-      { k: '总条数', v: `${st.allCount ?? '?'}（wc -l）`, source: 'memory/entries.jsonl', tone: st.reconcileOk === true ? 'ok' : 'bad' },
-      { k: '有效 / invalid / hidden', v: `${st.validCount ?? '?'} / ${st.invalidCount ?? '?'} / ${st.hiddenCount ?? '?'}`, source: 'entries.jsonl 解析' },
-      { k: '冷库', v: `${st.coldCount ?? '?'}（12 分片）`, source: 'memory/cold/*/*.jsonl.gz' },
-      { k: '今日新增', v: `${st.todayRows ?? '?'}（有效 ${st.todayValid ?? '?'}）`, source: 'entries.jsonl 按 t=今天' },
-      { k: '召回今日', v: `${st.recallToday ?? '?'} 次 · 命中率 ${st.recallTodayHitRate ?? '—'}% · 空手 ${st.recallEmpty ?? '?'} · 均 ${st.recallAvgMs ?? '—'}ms`, source: 'memory/retrieve.jsonl 今日 auto 行' },
-      { k: '容量', v: `${st.validCount ?? '?'}/${st.softLine ?? '?'} = ${pct}% · 下沉 ${st.sunkCount ?? 0} · 预计 ${st.etaDays ?? '—'} 天触线`, source: '有效条数 ÷ memory.capacity.softLine', tone: pct >= 80 ? 'bad' : pct >= 60 ? 'warn' : undefined },
-      { k: '情绪', v: `已算 ${st.emoScored ?? 0}（负 ${st.emoNegative ?? 0} / 正 ${st.emoPositive ?? 0} / 中 ${st.emoNeutral ?? 0}）`, source: 'memory/emotions.jsonl' },
-      { k: '向量', v: '已拆（2026-11-04：线上从未用过，实测无收益）', source: '按主人令移除，条目与召回均不再依赖', tone: 'dim' },
-      { k: '待确认', v: `${st.pendingCount ?? 0} 件（占位符 / evict 名单 / 分库再迁）`, source: '本页 ① 自检项' },
-      { k: '口径自检', v: String(st.reconcile ?? '未知'), source: '文件行数 vs 解析条数', tone: st.reconcileOk === true ? 'ok' : 'bad' },
-    ];
-
-    return { at: payload.at, capabilities: caps, overview, events: this.eventTail(20) };
-  }
-
-  /**
-   * 2026-10-30（抄识海 `shihai_check` 骨架，我们自己的四档）**事实核对**：
-   * 她那句话有没有记忆支撑。**只读、零模型调用、回执 ≤3 行**（不给原文，只给 id + 出处）。
-   *
-   * 四档：有据 / 无据 / 亲历·听说 / 细节淡了
-   *   · 有据   —— 1~2 条真命中，给 id + `file:line`
-   *   · 无据   —— 库里没有，建议按"我记不准"说，别拿常识凑
-   *   · 亲历/听说 —— 命中的出处场子 == 当前场子 → 亲历；否则 → 听说（可信度不同，说的时候要标）
-   *   · 细节淡了 —— 命中的是笔记/摘要、或正文太短 → 提醒别硬编细节
-   */
   private checkFact(sentence: string, to: string): string {
     const q = String(sentence || '').trim();
     if (!q) return '给我那句话（text），我才好核。';
@@ -9527,6 +9557,7 @@ __b = hits.slice();
   private fishRecall(query: string, to: string, detail: boolean): string {
     const q = String(query || '').trim();
     if (!q) return '要回忆哪件事？（给我一句自然语言就行）';
+    if (!scopeKeyOf(to, this.chatAlias ?? undefined)) return '回忆需要 to，请提供当前消息的会话标签。';
     const cfg = this.opts.cfg;
     const dir = String(cfg.memory?.dir ?? '').trim();
     const NL = String.fromCharCode(10);
@@ -9536,7 +9567,8 @@ __b = hits.slice();
     try {
       points = loadPoints(dir, { shihaiDir: String(cfg.memory?.recall?.unified?.shihaiDir ?? '') });
       const limit = Math.max(1, Math.min(8, Number(cfg.memory?.recall?.unified?.shihaiLimit ?? 4)));
-      point = matchPoints(points.points, q, limit)[0];
+      point = matchPoints(points.points, q, limit).find(candidate =>
+        this.pointVisibleInScope(candidate.provenance, to, candidate.pointers));
     } catch (err) {
       degraded.push(`识海读不了（${(err as Error).message}）`);
     }
@@ -9547,9 +9579,7 @@ __b = hits.slice();
      */
     let hits: Entry[] = [];
     try {
-      this.lastRecallHits = [];
-      this.recall(q, { scope: to || undefined });
-      hits = (this.lastRecallHits || []).map((h) => (h as unknown as Entry));
+      hits = (this.recall(q, { scope: to, detail }).matches ?? []).filter(entry => this.canShowRawEntryInScope(entry, to));
     } catch (err) {
       degraded.push(`记忆检索失败（${(err as Error).message}）`);
     }
@@ -9560,9 +9590,9 @@ __b = hits.slice();
       const ptr = point?.pointers?.[0] || '';
       if (ptr) {
         const rows = this.shihaiMapRows();
-        const row = rows.find((r) => String(r.fishEntryId) === ptr) || rows.find((r) => String((r as { shihaiPointId?: string }).shihaiPointId || '') === String(point?.id || ''));
-        if (row) mapRow = { fishEntryId: String(row.fishEntryId || ''), shihaiText: row.shihaiText };
-        pointerEntry = loadEntries(join(dir, 'entries.jsonl')).find((e) => String(e.id) === ptr);
+        const row = rows.find(r => r.fishEntryId === ptr);
+        pointerEntry = this.lookupByIds([ptr]).find(entry => this.canShowRawEntryInScope(entry, to));
+        if (row && pointerEntry) mapRow = { fishEntryId: ptr };
       }
     } catch {
       /* 映射表读不到就当没指针 */
@@ -9583,29 +9613,7 @@ __b = hits.slice();
         return sc(b) - sc(a);
       });
     }
-    /**
-     * 窄门只对她自己开口：`selfNames` 是**她的自称**（不含"主人"—— 主人的话不是她的亲历）。
-     * 会话比较走 `scopeKeyOf()`：库里 924 条 chat 是群名、55 条是 `group:` 号，字符串相等会误判。
-     */
-    const alias = this.chatAlias ?? undefined;
-    const scopeOf = (chat: string): string => {
-      try {
-        return scopeKeyOf(chat, alias);
-      } catch {
-        return String(chat || '');
-      }
-    };
-    const wantScope = to ? scopeOf(to) : '';
-    const aligned = alignReceipt({
-      query: q,
-      point,
-      hits,
-      pointerEntry,
-      selfNames: [...(currentIdentity().selfNames || []), '桌宠'],
-      sameChat: (chat: string) => (!wantScope ? true : !chat || scopeOf(chat) === wantScope),
-      currentChat: to,
-      selfCross: cfg.memory?.recall?.unified?.selfCrossSummary !== false,
-    });
+    const aligned = alignReceipt({ query: q, point, hits, pointerEntry });
     const budget = Number(cfg.memory?.recall?.unified?.budgetChars ?? 0) || (detail ? 1200 : 600);
     let out = '';
     try {
@@ -10012,7 +10020,8 @@ __b = hits.slice();
       hits: hits.map((h) => ({ id: h.id, score: h.final, region: h.region })),
     };
     try {
-      appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+      // 2026-11-06（P0）：检索台账按天/按大小轮转（以前只增不减，已 2.3MB）
+      appendLedgerLine(file, JSON.stringify(row) + '\n', { maxBytes: 4 * 1024 * 1024 });
     } catch (err) {
       this.host?.log.warn(`检索日志写入失败：${(err as Error).message}`);
     }
@@ -10729,6 +10738,58 @@ __b = hits.slice();
     return qq;
   }
 
+  /**
+   * P0-1（2026-11-10）：写入口 ownerId 的**唯一取值口径**。
+   *
+   * 为什么需要它：ingest 路径原来写死 `'1000000000'`，而生产主人是 1476831728 ——
+   * 审计基线 10,156 条 entries 里 10,035 条 ownerId 是占位号；同时另有两套口径各算各的
+   * （`ownerQq()` 推断、props/gate 各收一个 ownerQq 参数）。这里把"写什么"收敛成一处。
+   *
+   * 语义：
+   *   · `memory.privacy.ownerIdUnify === true` 且推断出真号 → 写真号；
+   *   · 否则 → 退回 `'1000000000'`（**旧行为**，含"推断不出来"的情形）。
+   * 为什么不退回空串：`appendEntries` 的 baseWeight 用 `ownerId === speakerId` 判主人权重，
+   * 退成空串会让主人自己的话从 4.0 静默掉到 1.5 —— 那是比占位号更难回滚的隐性变更。
+   */
+  private memoryOwnerId(): string {
+    if (this.opts.cfg.memory?.privacy?.ownerIdUnify !== true) return '1000000000';
+    const qq = this.ownerQq();
+    return /^\d{5,12}$/.test(qq) ? qq : '1000000000';
+  }
+
+  /**
+   * P0-3（2026-11-10）：只读影子。见 `memory/shadow.ts` 与 `memory.shadow.*` 四个开关。
+   *
+   * 只做投影 + 判定 + 追加一行台账；**不参与注入**、不写 entries、不读第二遍盘。
+   * 任何异常只 warn —— 影子存在的意义是"拿证据"，不是"多一个能让她不说话的单点"。
+   */
+  private shadowTick(input: {
+    query: string;
+    hits: Hit[];
+    entries: Entry[];
+    targetChats: string[];
+    memoryDir: string;
+    gate?: { kept: string[]; droppedEcho: number; droppedNoise: number; droppedPersona: number; droppedCrossChat: number };
+  }): void {
+    const sc = this.opts.cfg.memory?.shadow;
+    if (sc?.enabled !== true) return;
+    try {
+      const run = projectHits({
+        query: input.query,
+        hits: input.hits,
+        entries: input.entries,
+        targetChats: input.targetChats,
+        ownerQq: this.ownerQq(),
+        aliases: this.chatAlias ?? undefined,
+        gate: input.gate,
+        shadow: sc,
+      });
+      if (sc.audit !== false && input.memoryDir) appendShadowAudit(input.memoryDir, run);
+    } catch (err) {
+      this.host?.log.warn(`影子召回失败（不影响注入）：${String((err as Error)?.message || err).slice(0, 120)}`);
+    }
+  }
+
   private memoryEnvBlock(): string {
     const cfg = this.opts.cfg;
     if (cfg.enabled === false || cfg.memory?.recall?.enabled === false) return '';
@@ -10837,12 +10898,41 @@ __b = hits.slice();
     return block;
   }
 
-  envPromptVars(): Record<string, string> {
+  /** 读 ENV_PROMPT.md 里真实存在的 `{{占位符}}`（60 秒缓存；读不到返回 null）。 */
+  private envPromptRefs(): Set<string> | null {
+    const now = Date.now();
+    if (this.envPromptRefsCache && now - this.envPromptRefsCache.at < 60_000) return this.envPromptRefsCache.refs;
+    try {
+      const env = readFileSync(ENV_PROMPT_FILE, 'utf8');
+      const refs = new Set<string>();
+      for (const m of env.matchAll(/\{\{\s*([A-Za-z0-9_.]+)\s*\}\}/g)) refs.add(m[1]);
+      this.envPromptRefsCache = { at: now, refs };
+      return refs;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 所有前缀块的构造器（**惰性**，2026-11-06 P0）。
+   *
+   * 以前 `envPromptVars()` 是个大对象字面量：不管模板引不引用，每个块都会被求值。
+   * 其中 `lifeBlock()` 每轮都调 `loadPoints()` —— 识海 journal 一有写入就重放 510KB
+   * （859 行 / 522,612 B），还顺手 `lifeTick()` + `saveLife()` 写盘。这些副作用对前缀零贡献。
+   * 现在只执行 ENV_PROMPT.md 真引用到的块；没引用的一律不算（副作用一并消失）。
+   */
+  private envVarBuilders(): Array<[string, () => string]> {
     const cfg = this.opts.cfg;
-    const sticker = cfg.enabled !== false && cfg.sticker?.enabled !== false
-      ? `表情包可用：想配图时先调 fish_sticker 拿文件名，再在 qq_send 里写 [表情包:文件名]；建议约 ${Number(cfg.sticker.chance) || 0}% 的消息配一张，同一会话冷却 ${Number(cfg.sticker.cooldownSec) || 0} 秒。`
-      : '表情包挑选现在是关的。';
-    return { 'fishtools.sticker': sticker, 'fishtools.rules': this.rulesBlock(), 'fishtools.cards': this.cardsBlock(), 'fishtools.stateCard': this.stateCardBlock(), 'fishtools.resumeLine': this.resumeLineBlock(), 'fishtools.identity': this.identityBlock(), 'fishtools.memory': this.memoryEnvBlock(),
+    return [
+      ['fishtools.sticker', () => (cfg.enabled !== false && cfg.sticker?.enabled !== false
+        ? `表情包：由你自己判断是否适合配图，不设固定频率，也不要求每次都发。需要时先 fish_sticker(action="candidates", mood=...) 查看真实可用图片作为参考；你再结合语境决定是否配图，并用 fish_sticker(action="select", file=...) 明确选择当前表情索引中存在的精确文件名。候选工具不会替你选图；选择只校验文件和冷却。选择成功会返回 [表情包:文件名]，再把它放进 qq_send 正文。同一会话隔 ${Number(cfg.sticker.cooldownSec) || 0} 秒。`
+        : '表情包挑选现在是关的。')],
+      ['fishtools.rules', () => this.rulesBlock()],
+      ['fishtools.cards', () => this.cardsBlock()],
+      ['fishtools.stateCard', () => this.stateCardBlock()],
+      ['fishtools.resumeLine', () => this.resumeLineBlock()],
+      ['fishtools.identity', () => this.identityBlock()],
+      ['fishtools.memory', () => this.memoryEnvBlock()],
       /**
        * 2026-10-31（Phase 3）**心情从记忆里长出来**：
        * 桌宠原话「不许替我算我说出口的感受；算不出来就写不知道；宁可短，不许编」。
@@ -10850,17 +10940,65 @@ __b = hits.slice();
        * 零模型调用。**没数据就明说「现在没有情绪记录」**，不给默认"平静"。
        * 主人红线：不许静默降级 → 那句"没有情绪记录"必须出现在前缀的心情位置本身。
        */
-      'fishtools.mood': this.derivedMoodBlock(), 'fishtools.stickerToday': this.stickerSenseBlock(), 'fishtools.speech': cfg.enabled === false
-      ? '说话味道体检不可用。'
-      : '公开场合开口前先调 fish_check 过一遍（鱼八股/客服腔/演鱼）；✅ 才发，❌ 改完再查，两次不过就别发。手册在 workspace/说话味道-鱼八股.md。',
+      ['fishtools.mood', () => this.derivedMoodBlock()],
+      ['fishtools.stickerToday', () => this.stickerSenseBlock()],
+      ['fishtools.speech', () => (cfg.enabled === false
+        ? '说话味道体检不可用。'
+        : '公开场合开口前先调 fish_check 过一遍（鱼八股/客服腔/演鱼）；✅ 才发，❌ 改完再查，两次不过就别发。手册在 workspace/说话味道-鱼八股.md。')],
       /** 人味嗓子（2026-10-31 从 humanlike ENV_PROMPT.md 搬来）：只留「怎么说话」，砍工具教程/实现说明。 */
-      'fishtools.voice': this.voiceBlock(),
+      ['fishtools.voice', () => this.voiceBlock()],
       /** humanlike 三块替身（2026-10-31）动态状态注入：交情 / 作息 / 一起过的时间 */
-      'fishtools.affinity': this.affinityBlock(),
-      'fishtools.life': this.lifeBlock(),
-      'fishtools.together': this.togetherBlock(),
+      ['fishtools.affinity', () => this.affinityBlock()],
+      ['fishtools.life', () => this.lifeBlock()],
+      ['fishtools.together', () => this.togetherBlock()],
       /** ③④入口（2026-10-31 方案第三件）：惦记/目标账本自己冒头，不等她主动想起来查。 */
-      'fishtools.intents': this.intentsBlock() };
+      ['fishtools.intents', () => this.intentsBlock()],
+    ];
+  }
+
+  envPromptVars(): Record<string, string> {
+    const refs = this.envPromptRefs();
+    const out: Record<string, string> = {};
+    for (const [name, build] of this.envVarBuilders()) {
+      // 模板没引用 → 连算都不算（这是 2026-11-06 P0：剥离未被引用前缀块的副作用）
+      if (!refs || !refs.has(name)) continue;
+      if (this.integratedMemory() && this.integratedDynamicPrefix(name)) {
+        out[name] = '';
+        continue;
+      }
+      try {
+        out[name] = build();
+      } catch {
+        out[name] = '';
+      }
+    }
+    return out;
+  }
+
+  /** 诊断用：把所有块都算出来（面板「摊开前缀」要能看见休眠块的真实内容）。 */
+  envPromptVarsAll(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [name, build] of this.envVarBuilders()) {
+      if (this.integratedMemory() && this.integratedDynamicPrefix(name)) {
+        out[name] = '';
+        continue;
+      }
+      try {
+        out[name] = build();
+      } catch {
+        out[name] = '';
+      }
+    }
+    return out;
+  }
+
+  /** These fields are supplied only at current-batch request acceptance in
+   * integrated mode. A global last-active chat is never a safe substitute. */
+  private integratedDynamicPrefix(name: string): boolean {
+    return new Set(['fishtools.rules', 'fishtools.cards', 'fishtools.stateCard',
+      'fishtools.resumeLine', 'fishtools.identity', 'fishtools.memory', 'fishtools.mood',
+      'fishtools.affinity', 'fishtools.life', 'fishtools.together', 'fishtools.intents',
+      'fishtools.stickerToday']).has(name);
   }
 
   /**
@@ -10892,24 +11030,18 @@ __b = hits.slice();
     }
   }
 
-  /** humanlike 作息替身（2026-10-31）：先 tick 再渲染「在干嘛/心情/精力」。数据 data/humanlike/life.json。 */
+  /** Read-only rendering. Lifecycle/tools own state advancement and writes. */
   private lifeBlock(): string {
     try {
       const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
       if (!dir) return '';
       const file = join(dir, '..', '..', 'data', 'humanlike', 'life.json');
       const state = loadLife(file);
-      const lctx: LifeContext = { cfg: this.opts.cfg.life ?? {} };
-      lifeTick(state, lctx);
       const base = renderLifePrompt(state);
-      // ①→② 线：读识海最近带情绪的点，推真实心境（替代纯模板心情）。带惯性：上一段传进去、新 trace 写回。
+      // 仅渲染已有识海点和上一段 trace；读取前缀不推进或持久化状态。
       const pts = loadPoints(dir, { shihaiDir: String(this.opts.cfg.memory?.recall?.unified?.shihaiDir ?? '') }).points;
       const res = deriveMoodFromShihai(pts, undefined, state.moodTrace);
       if (res) {
-        if (res.trace !== state.moodTrace) {
-          state.moodTrace = res.trace;
-          saveLife(file, state);
-        }
         // 2026-11-02 前缀瘦身第 1 刀：原文不再常驻，只留一句碎片 + 指针 + 行为指令
         const frags = res.text.match(/「[^」]{1,30}」/g) || [];
         const frag = frags.length ? frags[frags.length - 1] : '';
@@ -10944,21 +11076,22 @@ __b = hits.slice();
       const dir = String(this.opts.cfg.memory?.dir ?? '').trim();
       if (!dir) return '';
       const dataDir = join(dir, '..', '..', 'data', 'fishtools');
-      const wants = loadMind(join(dataDir, 'mind.json')).filter((m) => !m.doneAt && !m.droppedAt);
-      const goals = loadGoals(join(dataDir, 'goals.json')).filter((g) => g.status === 'open' || g.status === 'doing');
-      if (!wants.length && !goals.length) return '';
-      const NL = String.fromCharCode(10);
-      const lines: string[] = [];
-      if (wants.length) {
-        const top = wants.slice(0, 2).map((m) => `- ${m.text}${m.dueAt ? `（${m.dueAt}）` : ''}`).join(NL);
-        lines.push(`惦记（共 ${wants.length}）：${NL}${top}`);
-      }
-      if (goals.length) {
-        const top = goals.slice(0, 2).map((g) => `- ${g.text}`).join(NL);
-        lines.push(`目标（共 ${goals.length}）：${NL}${top}`);
-      }
-      lines.push('（你自己记的，没人逼；做完了用 fish_want done / fish_want(action="goal", op="mark") 结掉。）');
-      return lines.join(NL);
+      // 2026-11-11 改（清单 §8 近因效应 + §4「删掉这句行为还成立吗」）：
+      // 目标账本不再每轮铺——它是任务清单，放在前缀里会把她推向"交代进度/追问"（实测追问收尾 4.7%）；
+      // 惦记只在"两小时内到点或已过期"时才进前缀，最多 1 条；其余靠她自己的 fish_want 查。
+      const now = Date.now();
+      const due = loadMind(join(dataDir, 'mind.json'))
+        .filter((m) => !m.doneAt && !m.droppedAt)
+        .filter((m) => {
+          if (!m.dueAt) return false;
+          const t = Date.parse(String(m.dueAt));
+          if (Number.isNaN(t)) return true; // 时间写得不像日期也照样提醒，别把惦记吞掉
+          return t <= now + 2 * 3600_000;
+        })
+        .slice(0, 1);
+      if (!due.length) return '';
+      const w = due[0];
+      return `惦记：${w.text}${w.dueAt ? `（${w.dueAt}）` : ''}`;
     } catch {
       return '';
     }
@@ -10994,7 +11127,7 @@ __b = hits.slice();
     if (this.moodCache && now - this.moodCache.at < 10 * 60 * 1000) {
       return this.moodCache.text;
     }
-    const fail = (where: string): string => `心情：推不出来（${where}）—— 不是编的，是真读不到，这一格不空着。`;
+    const fail = (where: string): string => `这会儿说不准（读不到 ${where}，这一格不编。）`;
 
     let pts: ReturnType<typeof loadPoints>['points'];
     try {
@@ -11027,6 +11160,67 @@ __b = hits.slice();
       // 推导抛错 → 用兜底心情，别整格空着（fallbackMood 永远返回非空）
       return fallbackMood();
     }
+  }
+
+  /** Public diagnostic projection only; never read memories, history, paths or errors here. */
+  statusPayload() {
+    const owners = {
+      session: 'native', handoff: 'native', heartbeat: 'native', workspace: 'native',
+      archive: 'fishbrain', autoRecall: 'fishbrain', continuity: 'fishbrain', maintenance: 'fishbrain', effects: 'channel-tools',
+    } as const;
+    const unknown = {
+      mode: 'unknown' as 'unknown' | 'integrated', phase: null as string | null,
+      generation: null as number | null, activation: null as number | null, pending: null as number | null,
+      inventory: Object.fromEntries(Object.keys(owners).map(key => [key, null])) as Record<string, string | null>,
+    };
+    let runtime = unknown;
+    try {
+      const port = (this.host as (WorldHost & { memoryRuntimePort?: { mode?: string; status?: () => unknown } }) | null)?.memoryRuntimePort;
+      if (port?.mode === 'integrated' && typeof port.status === 'function') {
+        const raw = port.status() as Record<string, unknown> | null;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.mode === 'integrated') {
+          const count = (value: unknown): number | null => Number.isSafeInteger(value) && Number(value) >= 0 ? value as number : null;
+          const inventory = raw.inventory && typeof raw.inventory === 'object' && !Array.isArray(raw.inventory)
+            ? raw.inventory as Record<string, unknown> : {};
+          runtime = {
+            mode: 'integrated',
+            phase: typeof raw.phase === 'string' && ['active', 'handoff', 'draining', 'inactive'].includes(raw.phase) ? raw.phase : null,
+            generation: count(raw.generation), activation: count(raw.activation), pending: count(raw.pending),
+            inventory: Object.fromEntries(Object.entries(owners).map(([key, owner]) => [key, inventory[key] === owner ? owner : null])),
+          };
+        }
+      }
+    } catch {
+      // Even a host diagnostic failure must not expose raw exception text or a partial green state.
+      runtime = unknown;
+    }
+    return { at: new Date().toISOString(), candidate: FISHBRAIN_CANDIDATE, configured: this.opts.cfg.enabled !== false, runtime };
+  }
+
+  async statusPage() {
+    const payload = this.statusPayload();
+    const { candidate, runtime } = payload;
+    const phase = ({ active: '运行中', handoff: '交接中', draining: '停止收尾中', inactive: '未运行' } as Record<string, string>)[runtime.phase ?? ''] ?? '未知';
+    const known = (value: number | null): string => value === null ? '未知' : String(value);
+    const allOwned = (keys: string[], owner: string): boolean => keys.every(key => runtime.inventory[key] === owner);
+    const capabilities = [
+      { name: '集成记忆运行', state: phase, tone: runtime.phase === 'active' ? 'ok' : runtime.phase === 'handoff' ? 'warn' : 'dim',
+        evidence: runtime.mode === 'integrated' ? '宿主能力端口' : '宿主状态未接入' },
+      { name: '会话 / 交接 / 心跳', state: allOwned(['session', 'handoff', 'heartbeat'], 'native') ? '宿主负责' : '未知', tone: 'dim',
+        evidence: '宿主负责会话、交接和心跳。' },
+      { name: '归档 / 自动回想 / 接续 / 整理', state: allOwned(['archive', 'autoRecall', 'continuity', 'maintenance'], 'fishbrain') ? '鱼脑负责' : '未知', tone: 'dim',
+        evidence: '鱼脑负责归档、回想、接续和整理。' },
+      { name: '消息发送', state: runtime.inventory.effects === 'channel-tools' ? '渠道工具负责' : '未知', tone: 'dim',
+        evidence: '消息发送由渠道工具负责。' },
+    ];
+    const overview = [
+      { k: '工具设置', v: payload.configured ? '开启' : '关闭', source: '当前 World 配置' },
+      { k: '运行模式 / 阶段', v: runtime.mode + ' / ' + phase, source: '宿主 memoryRuntimePort' },
+      { k: '运行代数', v: known(runtime.generation), source: '宿主 memoryRuntimePort' },
+      { k: '激活次数', v: known(runtime.activation), source: '宿主 memoryRuntimePort' },
+      { k: '待完成工作', v: known(runtime.pending), source: '宿主 memoryRuntimePort' },
+    ];
+    return { ...payload, capabilities, overview, events: [] as Array<{ at: string; kind: string; text: string; source: string }> };
   }
 
   /**
@@ -11098,13 +11292,13 @@ ${T('最后 20 条真实事件')}<div style="font-size:12.5px">${events || '<spa
         {
           label: '表情包',
           state: cfg.enabled === false || cfg.sticker?.enabled === false ? 'offline' : 'online',
-          hint: `概率 ${Number(cfg.sticker?.chance) || 0}% · 冷却 ${Number(cfg.sticker?.cooldownSec) || 0}s`,
+          hint: `模型自主选图 · 冷却 ${Number(cfg.sticker?.cooldownSec) || 0}s`,
         },
         // 2026-10-29：主人看着面板说「鱼脑十个模块只有 2 盏灯」——
         // 下面这 8 盏是十模块的真实健康度。缺数据一律 offline/warn 写清原因，**绝不假装在线**。
-        ...this.brainLamps(),
+        ...(this.integratedMemory() ? [] : this.brainLamps()),
       ],
-      config: fishtoolsConfigGroups(),
+      config: this.integratedMemory() ? nativeFishtoolsConfigGroups() : fishtoolsConfigGroups(),
       promptDocs: [
         {
           key: `worlds.${FISHTOOLS_ID}.envPrompt`,
@@ -11115,13 +11309,13 @@ ${T('最后 20 条真实事件')}<div style="font-size:12.5px">${events || '<spa
           vars: [
             { name: 'fishtools.cards', description: '常驻人物卡：当前场子最近在场的 2-3 人 + 各自最近一句原话（≤300 字，可关）。' },
             { name: 'fishtools.identity', description: '我认识的人（主人/同类/熟人，只给昵称不给号）。' },
-            { name: 'fishtools.sticker', description: '表情包怎么用、概率与冷却。' },
+            { name: 'fishtools.sticker', description: '表情包由模型按语境自主判断；候选查询、明确选图与冷却。' },
             { name: 'fishtools.memory', description: '近期记得的事（自动召回 3 条，带出处）。' },
             { name: 'fishtools.speech', description: '说话味道体检：什么时候该调 fish_check、手册在哪。' },
           ],
         },
       ],
-      panels: [
+      panels: this.integratedMemory() ? [] : [
         /**
          * 2026-10-30（主人改方向）：**面板只留这一页**「鱼脑 · 现状」。
          * 表情库墙 / 记忆大脑 / 在场 / 自检 / 待确认 / 整体框架 全部移出声明（界面上不再出现），
@@ -11143,13 +11337,13 @@ ${T('最后 20 条真实事件')}<div style="font-size:12.5px">${events || '<spa
       links: (this.starServingPort || this.starPort)
         ? [
             {
-              label: '鱼脑 · 现状（网页版）',
-              href: `http://127.0.0.1:${this.starServingPort || this.starPort}/panel`,
+              label: this.integratedMemory() ? '鱼脑星图' : '鱼脑 · 现状（网页版）',
+              href: 'http://127.0.0.1:' + (this.starServingPort || this.starPort) + (this.integratedMemory() ? '/' : '/panel'),
               inheritTheme: false,
             },
             {
-              label: '鱼脑 · 3D 星图',
-              href: `http://127.0.0.1:${this.starServingPort || this.starPort}/`,
+              label: this.integratedMemory() ? '鱼脑设置' : '鱼脑 · 3D 星图',
+              href: 'http://127.0.0.1:' + (this.starServingPort || this.starPort) + (this.integratedMemory() ? '/fishbrain/settings' : '/'),
               inheritTheme: false,
             },
           ]
@@ -11164,6 +11358,24 @@ ${T('最后 20 条真实事件')}<div style="font-size:12.5px">${events || '<spa
    */
   async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
     const cfg = this.opts.cfg;
+
+    if (this.integratedMemory()) {
+      if ((panel === 'settings' || panel === 'star') && this.opts.nativeUiAllowed?.() !== true) {
+        throw new Error('FISHBRAIN_OWNER_UI_REQUIRES_LOCAL_OR_AUTHENTICATED_HOST');
+      }
+      if (panel === 'settings' && method === 'state') return {config: readNativeFishtoolsSettings(cfg)};
+      if (panel === 'star' && method === 'graph' && this.opts.readNativeStar) {
+        const filters = args[0];
+        if (args.length > 1 || filters !== undefined && (!filters || typeof filters !== 'object' || Array.isArray(filters))) {
+          throw new Error('STAR_FILTER_INVALID');
+        }
+        return this.opts.readNativeStar(filters);
+      }
+      if (panel === 'status' && method === 'star') return this.opts.readNativeStar ? '#provider/world%3Afishtools/star' : '';
+      if ((panel === 'frame' || panel === 'sea' || panel === 'console') && method === 'stats') return this.statusPayload();
+      if (!(panel === 'status' && method === 'page')) throw new Error('FISHTOOLS_PANEL_UNAVAILABLE');
+      return this.statusPage();
+    }
 
     /**
      * 2026-10-30（面板）② 整体框架 / ③ 待确认 —— 数据面。
@@ -12251,8 +12463,6 @@ function experienceOfEvent(e: EventEnvelope): Omit<ExperienceRecord, 'id'> | nul
   }
   return null;
 }
-
-
 function parsePetEvent(e: EventEnvelope): { speaker: string; body: string; self?: boolean } | null {
   const type = String(e.type || '');
   /**
@@ -12280,31 +12490,76 @@ function parsePetEvent(e: EventEnvelope): { speaker: string; body: string; self?
   return { speaker: type === 'desktop-pet.touch' ? '桌宠互动' : '主人', body };
 }
 
+/** 解析器版本：写进隔离台账，事后能分清"这条是哪个版本的解析器漏的"。改解析正则时顺手加一。 */
+const QQ_PARSER_VERSION = 'qq-parse/2026-11-10.1';
+
+/** 解析器认得出的几种骨架（2026-11-10 加：出问题时按形态归因，不用再从原文里猜）。 */
+export type QqLineFormat = 'group-addr' | 'group-cn' | 'group-noid' | 'private-addr' | 'private-cn' | 'private-agg';
+
+/** 解析失败隔离台账的一行（data/fishtools/qq-parse-quarantine.jsonl）。 */
+interface QqParseQuarantineRow {
+  key: string;
+  at: string;
+  eventTs: string;
+  cursor: number;
+  run: string;
+  type: string;
+  source: string;
+  senderKey: string;
+  text: string;
+  errorKind: string;
+  parserVersion: string;
+  attempts: number;
+  nextAction: string;
+}
+
+/** 短哈希：隔离台账的幂等键用（正文太长，拿指纹比"这条是不是已经记过"）。 */
+function hashText(s: string): string {
+  return createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 16);
+}
+
 /**
  * 解析 qqbot 世界写进事件正文的那一行。
  *  群聊（旧）：`【QQ群 名字[group:123] 12:34】昵称(QQ:456)：正文`
  *  私聊（旧）：`【QQ私聊 12:34 昵称(QQ:456)】[private:456] 正文`
  *  群聊（新）：`【QQ群 名字（群号 123） 12:34】昵称(QQ:456)：正文`
  *  私聊（新）：`【QQ私聊 12:34 昵称(QQ:456)】：正文`
+ *  以上「时间」位 2026-11-08 起变成 **ISO 8601 带时区**（QQ 适配器 0.6.49+），两种都认。
  * 认不出就返回 null（表情/戳一戳/成员变动等事件不走这条路）。
  */
-export function parseQqLine(text: string): { chatName: string; chatAddr: string; personName: string; personId: string; body: string } | null {
+export function parseQqLine(text: string): { chatName: string; chatAddr: string; personName: string; personId: string; body: string; format: QqLineFormat } | null {
   if (!text) return null;
+  /**
+   * 2026-11-10 修复（P0，QQ 适配器 0.6.49+ 把正文时间改成 ISO 8601）：
+   * qq-final 的 CHANGELOG 0.6.49 写得很清楚 ——「入站 QQ 消息正文显示原发送时间（ISO 8601，含时区）」，
+   * 实测样本（`runs` 目录下 events.jsonl 原文）：
+   *   私聊 `【QQ私聊 2026-11-09T19:19:00.000+08:00 Magical Angel(QQ:368941037)】：#-1745941993 想学剪辑`
+   *   群聊 `【QQ群 幼稚园（群号 558095921） 2026-11-10T09:17:50.000+08:00】Magical Angel(QQ:368941037)：#-519282659 @我`
+   * 旧正则只认 `\d{1,2}:\d{2}`，ISO 的私聊**一条都认不出**；而归档链遇到 null 只是「重试 5 次后跳过」，
+   * 游标照旧往前推 → 11-08 00:32（0.6.49 落地）起私聊静默全丢（实测 31 条没进 memory）。
+   * 这里把时间位抽象成 `TS`：`HH:MM[:SS]`（旧）**或** ISO 8601 带时区（新，含 `Z` / `+08:00` / 毫秒）。
+   * ⚠️ 时间**只用来识别**，不许进人名、也不许进正文：归档行的时刻一律取事件 `e.ts`
+   * （见 world.ts:3007 `String(e.ts ?? '').slice(11, 19)`，day 用 :2964 `slice(0, 10)`），
+   * 正文本该是「谁说了什么」，把 ISO 当正文会污染记忆（也是这条 P0 的另一种丢数据方式）。
+   */
+  const TS = String.raw`(?:\d{1,2}:\d{2}(?::\d{2})?|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)`;
   const group = /^【QQ群\s+(.+?)\[((?:group|private):\d+)\][^】]*】(.+?)\(QQ:(\d+)\)[：:]\s?([\s\S]*)$/.exec(text);
   if (group) {
     return {
       chatName: group[1], chatAddr: group[2], personName: group[3], personId: group[4],
-      body: group[5] ?? '',
+      body: group[5] ?? '', format: 'group-addr',
     };
   }
   // 2026-10-30 修复（P0-#1，同一处口径）：旧私聊正则原来用 `(\S+?)` 取人名、`\]\s?` 收正文，
   // 实测两处都错 —— `Magical Angel` 被截成 `Angel`；正文前面多带一个 `：`（`】：#id 正文` 里的冒号），
   // 而下游只会剥 `#id`，于是归档里留下一行 `：#1838244077 嘟嘟`。改成 `(.+?)` + 吃掉可选冒号。
-  const priv = /^【QQ私聊\s+(?:\d{1,2}:\d{2}(?::\d{2})?\s+)?(.+?)\(QQ:(\d+)\)】\[((?:group|private):\d+)\]\s*[：:]?\s?([\s\S]*)$/.exec(text);
+  // 2026-11-10：时间位也换成 TS（旧形 + `[private:]` 标记的组合，新适配器已不产；放着不管，
+  // 万一哪天回来就会把 ISO 时间当成人名前半截 → 记忆里出现「2026-11-09T19:19:00.000+08:00 某某」）。
+  const priv = new RegExp(String.raw`^【QQ私聊\s+(?:${TS}\s+)?(.+?)\(QQ:(\d+)\)】\[((?:group|private):\d+)\]\s*[：:]?\s?([\s\S]*)$`).exec(text);
   if (priv) {
     return {
       chatName: '私聊', chatAddr: priv[3], personName: priv[1], personId: priv[2],
-      body: priv[4] ?? '',
+      body: priv[4] ?? '', format: 'private-addr',
     };
   }
   // 2026-10-30 修复（P0-#1）：宿主 10-30 换了写法 —— 群号改成全角「（群号 915679169）」，
@@ -12316,7 +12571,7 @@ export function parseQqLine(text: string): { chatName: string; chatAddr: string;
   if (groupCn) {
     return {
       chatName: groupCn[1].trim(), chatAddr: `group:${groupCn[2]}`, personName: groupCn[3], personId: groupCn[4],
-      body: groupCn[5] ?? '',
+      body: groupCn[5] ?? '', format: 'group-cn',
     };
   }
   /**
@@ -12326,19 +12581,35 @@ export function parseQqLine(text: string): { chatName: string; chatAddr: string;
    * 游标停在这条前面重试 + 告警（绝不静默丢）。
    * 注意顺序：必须放在「带群号」的两条**之后**，否则它会把带群号的写法也匹配成"无群号"。
    */
-  const groupNoId = /^【QQ群\s+([^】]*?)\s*\d{1,2}:\d{2}(?::\d{2})?\s*】\s*(.+?)\(QQ:(\d+)\)[：:]\s?([\s\S]*)$/.exec(text);
+  // 时间位同时认 `HH:MM[:SS]` 与 ISO 8601（见上面的 TS 说明）——群名里绝不会出现时间串，所以放宽无害。
+  const groupNoId = new RegExp(String.raw`^【QQ群\s+([^】]*?)\s*${TS}\s*】\s*(.+?)\(QQ:(\d+)\)[：:]\s?([\s\S]*)$`).exec(text);
   if (groupNoId) {
     return {
       chatName: groupNoId[1].trim(), chatAddr: '', personName: groupNoId[2], personId: groupNoId[3],
-      body: groupNoId[4] ?? '',
+      body: groupNoId[4] ?? '', format: 'group-noid',
     };
   }
-  const privCn = /^【QQ私聊\s+\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\(QQ:(\d+)\)】[：:]?\s?([\s\S]*)$/.exec(text);
+  // 私聊标准形：`【QQ私聊 <时间> 昵称(QQ:号)】[：]?正文`，时间 = `HH:MM[:SS]` 或 ISO 8601（两种都认）。
+  const privCn = new RegExp(String.raw`^【QQ私聊\s+${TS}\s+(.+?)\(QQ:(\d+)\)】[：:]?\s?([\s\S]*)$`).exec(text);
   if (privCn) {
     // 私聊没有群号可抄，会话地址就用对端 QQ（对方是谁，这条私聊就是谁的场子）
     return {
       chatName: '私聊', chatAddr: `private:${privCn[2]}`, personName: privCn[1].trim(), personId: privCn[2],
-      body: privCn[3] ?? '',
+      body: privCn[3] ?? '', format: 'private-cn',
+    };
+  }
+  /**
+   * 2026-11-10 新增：**聚合私聊形态** —— `【QQ私聊 <时间>】昵称(QQ:号)：正文`（名字在 `】` 外面）。
+   * 出处：qq-final `aggregatePrivate`（窗口内第二条起往同一事件里追加一行
+   * `\n【QQ私聊 <时间>】昵称(QQ:号)：正文`，事件 ts 取首条时间）。生产库现在 0 条这种形态，
+   * 但代码路径确实在，不认就是下一次「静默丢」——和这次的 P0 同一类。
+   * body 可能连带后续几条的前缀行，原样保留（这里是「识别层」，不做拆条）。
+   */
+  const privAgg = new RegExp(String.raw`^【QQ私聊\s*${TS}\s*】\s*(.+?)\(QQ:(\d+)\)[：:]?\s?([\s\S]*)$`).exec(text);
+  if (privAgg) {
+    return {
+      chatName: '私聊', chatAddr: `private:${privAgg[2]}`, personName: privAgg[1].trim(), personId: privAgg[2],
+      body: privAgg[3] ?? '', format: 'private-agg',
     };
   }
   return null;

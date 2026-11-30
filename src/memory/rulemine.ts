@@ -5,8 +5,11 @@
  *   - 手动：主人（或我）把候选挪进 rules.md 才算正式铁律
  * 为什么不做全自动：① 她理解偏了会给自己加一条假约束；② 每加一条改一次前缀 = 一次缓存重算，规矩越长越挤。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {resolve,dirname,basename} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
+import {readEntriesSnapshot,transactEntries,sha256} from './txn.ts';
+import {withFileSetTransaction,readFileSet,readFileSetOperation,commitFileSet} from './file-set.ts';
+const observed=new WeakMap<RuleCandidate[],{file:string;revision:string}>();
 
 export interface RuleCandidate {
   /** 稳定 id：原文归一化后的短哈希 */
@@ -119,28 +122,45 @@ export function isDuplicate(text: string, others: string[]): boolean {
 }
 
 export function loadPending(file: string): RuleCandidate[] {
-  if (!existsSync(file)) return [];
-  try {
-    return readFileSync(file, 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => {
-        try {
-          const o = JSON.parse(l) as RuleCandidate;
-          return o && o.text ? o : null;
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is RuleCandidate => !!x);
-  } catch {
-    return [];
-  }
+  const snapshot=readEntriesSnapshot(file),out=snapshot.entries.filter(o=>typeof o.id==='string'&&typeof o.text==='string'&&o.text) as RuleCandidate[];
+  observed.set(out,{file:resolve(file),revision:snapshot.revision});return out;
 }
 
-export function savePending(file: string, list: RuleCandidate[]): void {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, list.map((c) => JSON.stringify(c)).join('\n') + (list.length ? '\n' : ''), 'utf8');
+function pendingBytes(raw:Buffer,captured:RuleCandidate[]):Buffer{
+  const targets=new Map(captured.map(c=>[c.id,c])),parts:Buffer[]=[];
+  for(let at=0;at<raw.length;){const newline=raw.indexOf(10,at),end=newline<0?raw.length:newline+1,span=raw.subarray(at,end);at=end;let row;try{const text=span.toString('utf8');if(!Buffer.from(text).equals(span))throw Error();row=JSON.parse(text);}catch{parts.push(span);continue;}
+    if(!row||typeof row.id!=='string'||typeof row.text!=='string'){parts.push(span);continue;}
+    const next=targets.get(row.id);if(next){parts.push(JSON.stringify(next)===JSON.stringify(row)?span:Buffer.from(JSON.stringify(next)+'\n'));targets.delete(row.id);}
+  }
+  const prior=Buffer.concat(parts),extra=[...targets.values()].map(row=>JSON.stringify(row)+'\n').join('');
+  return extra?Buffer.concat([prior,prior.length&&prior.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),Buffer.from(extra)]):prior;
+}
+
+export function savePending(file: string, list: RuleCandidate[],opts:{base?:RuleCandidate[]}={}): void {
+  const captured=JSON.parse(JSON.stringify(list)) as RuleCandidate[],base=observed.get(opts.base??list);
+  if(base&&base.file!==resolve(file))throw Error('PENDING_SOURCE_MISMATCH');
+  if(captured.some(c=>!c||typeof c.id!=='string'||!c.id||typeof c.text!=='string'||!c.text)||new Set(captured.map(c=>c.id)).size!==captured.length)throw Error('INVALID_PENDING_RECORD');
+  const result=transactEntries(file,snapshot=>{
+    if(!base&&snapshot.bytes)throw Error('PENDING_VERSION_REQUIRED');
+    return{raw:pendingBytes(snapshot.rawBytes,captured)};
+  },base?{expectRevision:base.revision}:{});observed.set(list,{file:resolve(file),revision:result.revision});
+}
+
+/** Exact candidate adoption is one recoverable rules/pending transaction. */
+export function adoptPending(file:string,rulesFile:string,candidate:RuleCandidate,note=''){
+  file=resolve(file);rulesFile=resolve(rulesFile);const directory=dirname(file);
+  if(dirname(rulesFile).toLowerCase()!==directory.toLowerCase()||rulesFile.toLowerCase()===file.toLowerCase()||!candidate?.id||typeof candidate.text!=='string'||!candidate.text.trim()||candidate.text.length>2000||/[\r\n\0]/.test(candidate.text)||typeof note!=='string'||note.length>120||/[\r\n\0]/.test(note))throw Error('INVALID_RULE_ADOPTION');
+  const captured=JSON.parse(JSON.stringify(candidate)) as RuleCandidate,paths=[basename(file),basename(rulesFile)],operationId='rule-adopt-'+sha256(JSON.stringify({paths,candidate:captured,note}));
+  return withFileSetTransaction(directory,()=>{
+    if(readFileSetOperation({directory,operationId}))return{status:'FINALIZED',operationId};
+    const snapshots=readFileSet({directory,paths}),current=snapshots[0].entries.filter(c=>c.id===captured.id);
+    if(current.length!==1||!isDeepStrictEqual(current[0],captured))throw Error('PENDING_CANDIDATE_CHANGED');
+    const original=snapshots[1].rawBytes,raw=original.toString('utf8');if(!Buffer.from(raw).equals(original)||raw.includes('\0'))throw Error('RULES_SOURCE_ENCODING');
+    const line='- '+captured.text+(note?' @triggers: '+note:'')+'\n',rules=Buffer.concat([original,original.length&&original.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),Buffer.from(line)]);
+    const pending=pendingBytes(snapshots[0].rawBytes,snapshots[0].entries.filter(c=>typeof c.id==='string'&&typeof c.text==='string'&&c.id!==captured.id) as RuleCandidate[]);
+    commitFileSet({directory,operationId,changes:paths.map((path,i)=>({path,expectedRevision:snapshots[i].committedRevision,bytes:i===0?pending:rules}))});
+    return{status:'FINALIZED',operationId};
+  });
 }
 
 /**
@@ -148,12 +168,12 @@ export function savePending(file: string, list: RuleCandidate[]): void {
  * existingRules 传已生效铁律原文，避免收一条已经在 rules.md 里的。
  */
 export function appendPending(file: string, cand: RuleCandidate, existingRules: string[] = []): boolean {
-  const list = loadPending(file);
-  const pool = [...list.map((c) => c.text), ...existingRules];
-  if (isDuplicate(cand.text, pool)) return false;
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, JSON.stringify(cand) + '\n', 'utf8');
-  return true;
+  const captured=JSON.parse(JSON.stringify(cand)) as RuleCandidate,rules=[...existingRules];
+  return transactEntries(file,snapshot=>{
+    const pool=[...snapshot.entries.filter(c=>typeof c.text==='string').map(c=>c.text as string),...rules];
+    if(isDuplicate(captured.text,pool))return{raw:snapshot.rawBytes,value:false};
+    return{raw:Buffer.concat([snapshot.rawBytes,snapshot.bytes&&snapshot.rawBytes.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),Buffer.from(JSON.stringify(captured)+'\n')]),value:true};
+  }).value as boolean;
 }
 
 /** 给「每日汇报 / fish_memory 查候选」用：确定性输出。 */

@@ -119,16 +119,20 @@ export function checkHealth(input: HealthInput): HealthReport {
     }
   }
   const minsAgo = lastArchive ? Math.round((Date.now() - Date.parse(lastArchive)) / 60000) : -1;
+  // 2026-11-04（新装用户实测）：空库报「没有归档 fail」是误报 —— 一条消息都还没进来。
+  const freshLib = entries.length === 0;
   push({
     id: 'archive-fresh',
     label: '归档在动',
-    level: minsAgo < 0 ? 'fail' : minsAgo <= 30 ? 'ok' : minsAgo <= 180 ? 'attention' : 'fail',
-    value: minsAgo < 0 ? '没有归档' : `${minsAgo} 分钟前`,
+    level: freshLib && minsAgo < 0 ? 'ok' : minsAgo < 0 ? 'fail' : minsAgo <= 30 ? 'ok' : minsAgo <= 180 ? 'attention' : 'fail',
+    value: freshLib && minsAgo < 0 ? '刚装好，还没有归档' : minsAgo < 0 ? '没有归档' : `${minsAgo} 分钟前`,
     detail:
-      minsAgo < 0
-        ? '找不到最近的归档文件 —— 入库可能停了'
-        : `最近一次落盘 ${lastArchive.slice(0, 16)}（那份 ${lastCount} 行）。超过 3 小时不动就要查是不是卡了。`,
-    fix: '看 core.log 有没有"归档"相关报错；确认 Coo 是不是还连着 QQ。',
+      freshLib && minsAgo < 0
+        ? '新装的库还是空的 —— 第一句话落盘之后，这里就会开始显示「几分钟前」。'
+        : minsAgo < 0
+          ? '找不到最近的归档文件 —— 入库可能停了'
+          : `最近一次落盘 ${lastArchive.slice(0, 16)}（那份 ${lastCount} 行）。超过 3 小时不动就要查是不是卡了。`,
+    fix: freshLib && minsAgo < 0 ? '不用管，先跟她说句话。' : '看 core.log 有没有"归档"相关报错；确认 Coo 是不是还连着 QQ。',
   });
 
   // ── L2 条目 ──────────────────────────────────────────────
@@ -262,13 +266,18 @@ export function checkHealth(input: HealthInput): HealthReport {
   push({
     id: 'cold-shards',
     label: '冷库完整',
-    level: coldShards > 0 ? 'ok' : 'attention',
+    level: coldShards > 0 || freshLib ? 'ok' : 'attention',
     value: `${coldShards} 个分片`,
     detail:
       coldShards > 0
         ? `冷库 ${coldShards} 个分片在（搬走的东西还查得到）`
-        : '冷库是空的 —— 还没搬过，或分片丢了',
-    fix: '跑 tools/split-memory-drift-check.mjs 验一致性。',
+        : freshLib
+          ? '冷的都是两周以前的老记忆，新装的库还没到那一步（正常）。'
+          : '冷库是空的 —— 还没搬过，或分片丢了',
+    fix:
+      coldShards > 0 || freshLib
+        ? '不用管。'
+        : '先看 core.log 里有没有「[冷库]」相关报错；要手工体检，仓库 tools/ 下有 split-memory-drift-check.mjs。',
   });
 
   // ── 汇总 ─────────────────────────────────────────────────

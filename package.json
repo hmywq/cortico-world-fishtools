@@ -1,10 +1,10 @@
 {
   "name": "cortico-world-fishtools",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "type": "module",
   "main": "./src/index.ts",
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --experimental-transform-types --test test/*.test.mjs",
     "import-memory": "node scripts/import-memory.mjs"
   },
   "exports": {
@@ -33,7 +33,9 @@
     "ENV_PROMPT.md",
     "ingest-criteria.md",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
+    "THIRD-PARTY-NOTICES.txt",
     "MANIFEST.json"
   ],
   "author": {

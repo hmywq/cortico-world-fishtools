@@ -7,7 +7,7 @@
  * 这个服务只做四件事：
  *   1. 发 HTML（`/`，深色外壳 + #root + <script src=/star.js>）
  *   2. 发前端产物（`/star.js`，dist 里那份 esbuild 打包的 three 星图）
- *   3. 回数据（`/api/graph` 识海点+连线，`/api/status` 惦记/目标/记忆统计）——直接读数据文件，不经 Core 接口
+ *   3. 回数据（`/api/graph` 识海点+连线；`/api/status` 读 Host 的脱敏健康摘要，不依赖 graph）
  *   4. 只绑 127.0.0.1；端口被占向后顺延，最多试 20 个
  *
  * 零假动画原则：所有返回的都是真实数据；前端只做一次性布局 + 用户交互旋转，
@@ -15,7 +15,9 @@
  */
 
 import { readFileSync, existsSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { request as coreRequest } from 'node:http';
 import { loadPoints } from './memory/shihai.ts';
 import { loadEntries } from './memory/store.ts';
 import { readRuntime, readDelta } from './runtime-status.ts';
@@ -36,7 +38,110 @@ export interface StarServerOptions {
   runtime?: () => Record<string, unknown>;
   /** 「鱼脑 · 现状」网页版的 HTML（世界自己渲染；拿不到就返回 null）。 */
   statusHtml?: () => Promise<string | null>;
+  nativeData?: {
+    readGraph(filters: Record<string, unknown>): Promise<any>;
+    readDiagnostics?(): unknown;
+    readSettings(): { automaticRecall: boolean; background: boolean; starLimit: number };
+    allowed(): boolean;
+    coreConfigUrl?: string;
+    readWorkspaceFiles?(params: Record<string, unknown>): Promise<unknown> | unknown;
+    readWorkspaceFile?(params: { path: string; revision: string }): Promise<unknown> | unknown;
+    readLearningState?(): Promise<unknown> | unknown;
+    decideSkill?(body: { action: 'approve' | 'retire'; targetId: string; expectedVersion: string }): Promise<unknown> | unknown;
+  };
+  settingsBundlePath?: string;
+  settingsStylePath?: string;
 }
+
+const nativeRegion = (item: any): string => String(item.region || (!['history','original','experience'].includes(item.category) && item.category) || 'unknown');
+function nativeRow(item: any): any {
+  const row: any = { id:String(item.id), t:String(item.time ?? item.ts ?? ''), tMs:parseT(item.time ?? item.ts), region:nativeRegion(item), text:String(item.text ?? item.excerpt ?? item.label ?? '') };
+  for (const field of ['level','weight','hits','kind','mood','emotion','depth','feeling','thought','laili','moodAfter','fade','aliases','pointers','linkCount','sourceCategory','state','status','version','expectedVersion','sourceStatus','sourcePath','srcLine','tags','links','src','legacyArchive','visualOnly','provenanceStatus','provenanceNote','legacyProfile','legacyId','displayRedacted','degradedFields','redactedFields']) {
+    if (item[field] !== undefined && item[field] !== null) row[field]=item[field];
+  }
+  if (item.level === 'important') row.important=true;
+  return row;
+}
+/** Pass only metadata supplied by the trusted graph reader, never query parameters. */
+function nativeSnapshot(value: any): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const key of ['scope','realmRef','snapshotAt']) if (typeof value?.[key] === 'string') result[key] = value[key];
+  if (Number.isFinite(value?.samplingLimit)) result.samplingLimit = value.samplingLimit;
+  return result;
+}
+const safeStatus = (value: unknown): string | null => typeof value === 'string' && ['NEW','STARTING','READY','UPDATING','DRAINING','UNAVAILABLE','QUARANTINED','STOPPED','PENDING','COMPLETED','FAILED','BLOCKED','CLOSED'].includes(value.toUpperCase()) ? value.toUpperCase() : null;
+const safeCount = (value: unknown): number | null => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : null;
+const safeCode = (value: unknown): string | null => typeof value === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(value) ? value : value ? 'UNCLASSIFIED_FAILURE' : null;
+function nativeDiagnostics(value: any): Record<string, unknown> {
+  const catalog=value?.catalog??{},ledger=value?.ledger??{},worker=value?.memory??value?.worker??{},maintenance=value?.nativeMaintenance??value?.maintenance??{},last=maintenance?.lastRun??maintenance;
+  return {
+    catalog:{state:safeStatus(catalog.state),hasEpoch:typeof catalog.catalogEpoch==='string',sources:safeCount(catalog.sources),segments:safeCount(catalog.segments),active:safeCount(catalog.active),failureCode:safeCode(catalog.failureCode??catalog.failure)},
+    ledger:{state:safeStatus(ledger.status),sequence:safeCount(ledger.sequence),pendingSegments:safeCount(ledger.pendingSegments),pendingEvents:safeCount(ledger.pendingEvents),pendingRecords:safeCount(ledger.pendingRecords)},
+    worker:{state:safeStatus(worker.state),pending:safeCount(worker.pending),pendingSourceReads:safeCount(worker.pendingSourceReads),sourceCount:safeCount(worker.sourceCount)},
+    maintenance:{active:maintenance.active===true,state:safeStatus(last?.status),processed:safeCount(last?.processed),published:safeCount(last?.published),duplicates:safeCount(last?.duplicates),skipped:safeCount(last?.skipped)},
+    lastPreparationCode:safeCode(value?.lastPreparationCode??value?.lastPreparationError),
+  };
+}
+function safeErrorCode(error: unknown): string {
+  const value=error&&typeof error==='object'&&'message'in error?(error as Error).message:String(error??'');
+  return /^[A-Z][A-Z0-9_]{2,80}$/.test(value)?value:'INTERNAL_ERROR';
+}
+function nativeRegions(value: any): Record<string,number> {
+  if (value.regions && typeof value.regions === 'object') return value.regions;
+  const regions: Record<string,number>={};
+  for (const item of value.items ?? []) { const region=nativeRegion(item); regions[region]=(regions[region]??0)+1; }
+  return regions;
+}
+async function requestBody(req: IncomingMessage, maxBytes = 16384): Promise<Record<string, unknown>> {
+  const chunks: Buffer[]=[]; let size=0;
+  for await (const chunk of req) { const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk); size+=bytes.length; if(size>maxBytes)throw Error('REQUEST_TOO_LARGE'); chunks.push(bytes); }
+  const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if(!value||typeof value!=='object'||Array.isArray(value))throw Error('REQUEST_INVALID');
+  return value as Record<string,unknown>;
+}
+function nativeGraphData(value: any): Record<string, unknown> {
+  const counts=value?.counts??{}, items=Array.isArray(value?.items)?value.items:[], links=Array.isArray(value?.links)?value.links:[];
+  const regions=nativeRegions(value), memoryPoints=items.map(nativeRow);
+  const byId=new Map(memoryPoints.map((item:any)=>[item.id,item]));
+  const same:Array<{a:string;b:string}>=[],cross:Array<{a:string;b:string}>=[],pairs=new Map<string,number>();
+  for(const link of links){const a=byId.get(String(link.from)),b=byId.get(String(link.to));if(!a||!b)continue;(a.region===b.region?same:cross).push({a:a.id,b:b.id});if(a.region!==b.region){const key=[a.region,b.region].sort().join('\0');pairs.set(key,(pairs.get(key)??0)+1);}}
+  const clusterLinks=[...pairs].map(([key,count])=>{const [a,b]=key.split('\0');return {a,b,count};});
+  const total=Number(value.memoryTotal??counts.total??memoryPoints.length);
+  const categoryCounts={history:Number(counts.history??0),original:Number(counts.original??0),experience:Number(counts.experience??0)};
+  const clusterStats=value.clusterStats??Object.entries(regions).map(([region,count])=>({region,count,first:'',last:''}));
+  const points=(Array.isArray(value.corePoints)?value.corePoints:[]).map((point:any)=>({...point,handle:String(point.handle??point.id),gist:String(point.gist??point.title??point.label??point.excerpt??''),ts:point.ts??point.time??point.created,pointers:Array.isArray(point.pointers)?point.pointers:[]}));
+  const coreIds=new Map(points.flatMap((point:any)=>[[String(point.id),point.handle],[point.handle,point.handle]]));
+  const rawLinks=Array.isArray(value.corePointLinks)?value.corePointLinks:points.flatMap((point:any)=>(point.links??[]).map((link:any)=>({...link,from:point.handle})));
+  const corePairs=new Map<string,any>();
+  for (const link of rawLinks) {
+    const fromHandle=coreIds.get(String(link.fromHandle??link.from)),toHandle=coreIds.get(String(link.toHandle??link.to));
+    if (!fromHandle || !toHandle || fromHandle===toHandle) continue;
+    const pair=[fromHandle,toHandle].sort().join('\0');
+    const weight=Number.isFinite(link.weight)?link.weight:1;
+    if (!corePairs.has(pair) || weight>corePairs.get(pair).weight) corePairs.set(pair,{fromHandle,toHandle,basis:String(link.basis??link.kind??''),weight});
+  }
+  const coreLinkList=[...corePairs.values()], moods:Record<string,number>={},laili:Record<string,number>={},kinds:Record<string,number>={};
+  const linkedHandles=new Set(coreLinkList.flatMap(link=>[link.fromHandle,link.toHandle]));
+  for (const point of points) {
+    for (const [field,result] of [['mood',moods],['laili',laili],['kind',kinds]] as const) { if(point[field])result[point[field]]=(result[point[field]]??0)+1; }
+    point.linkCount=coreLinkList.filter(link=>link.fromHandle===point.handle||link.toHandle===point.handle).length;
+  }
+  return {...nativeSnapshot(value),nativeMode:true,points,links:coreLinkList,clusterLinks,coreLinks:value.coreLinks??[],clusterStats,stats:{points:points.length,degraded:points.filter((point:any)=>point.displayRedacted===true||Number(point.degradedFields)>0).length,archivePoints:points.filter((point:any)=>point.legacyArchive===true).length,verifiedPoints:points.filter((point:any)=>point.legacyArchive!==true).length,mooded:points.filter((point:any)=>point.mood).length,linked:linkedHandles.size,moods,laili,kinds},memory:{total,regions,points:memoryPoints},memoryEdges:{same,cross,sameTotal:same.length,crossTotal:cross.length},nativeCounts:categoryCounts};
+}
+function nativeClusterData(value: any, region: string, offset: number, limit: number): Record<string,unknown> {
+  const items=(value.items??[]).map(nativeRow), summary=(value.clusterStats??[]).find((item:any)=>item.region===region);
+  const first=String(summary?.first??''),last=String(summary?.last??'');
+  const detail:any={region,count:Number(value.matchedTotal??summary?.count??items.length),timeSpan:{first,last,spanMs:parseT(last)-parseT(first)},offset,limit,items};
+  if(summary?.levels)detail.levels=summary.levels;
+  if(summary?.weight)detail.weight=summary.weight;
+  else if(Number.isFinite(summary?.weightAvg))detail.weight={avg:summary.weightAvg};
+  if(summary?.hitStats)detail.hits=summary.hitStats;
+  else if(summary?.hits && typeof summary.hits==='object')detail.hits=summary.hits;
+  else if(Number.isFinite(summary?.hits))detail.hits={sum:summary.hits};
+  if(summary?.speakers)detail.speakers=summary.speakers;
+  return detail;
+}
+const SETTINGS_HTML='<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>鱼脑设置</title><link rel="stylesheet" href="/fishbrain-settings.css"></head><body><div id="fishbrain-settings-root"></div><script type="module" src="/fishbrain-settings.js"></script></body></html>';
 
 /** 页面外壳。CSS 变量按深色主题补齐，星图自己全 canvas，外壳只提供一个干净底。 */
 const SHELL = `<!doctype html>
@@ -497,11 +602,54 @@ export async function startStarServer(
     const tryPort = opts.port + i;
     try {
       const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+        const requestId=randomUUID();
+        res.setHeader('X-Request-Id',requestId);
         try {
           const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
           const url = reqUrl.pathname;
+          const managementRoute = ['/api/workspace/files','/api/workspace/preview','/api/shihai/learning','/api/skills/decision'].includes(url);
+          if (managementRoute) {
+            if (!opts.nativeData || !opts.nativeData.allowed()) { json(res,403,{error:'NATIVE_UI_FORBIDDEN',requestId}); return; }
+            const address=server.address();
+            const actualPort=address && typeof address !== 'string' ? address.port : 0;
+            const allowedHosts=[`127.0.0.1:${actualPort}`,`localhost:${actualPort}`,`[::1]:${actualPort}`];
+            const host=req.headers.host;
+            if (!host || !allowedHosts.includes(host)) { json(res,403,{error:'CROSS_ORIGIN_FORBIDDEN',requestId}); return; }
+            const origin=req.headers.origin;
+            if (origin && !allowedHosts.some(allowedHost=>origin===`http://${allowedHost}`)) { json(res,403,{error:'CROSS_ORIGIN_FORBIDDEN',requestId}); return; }
+            if (url !== '/api/skills/decision' && req.method !== 'GET') { json(res,405,{error:'METHOD_NOT_ALLOWED',requestId}); return; }
+            if (url === '/api/workspace/files') {
+              if (!opts.nativeData.readWorkspaceFiles) { json(res,503,{error:'WORKSPACE_FILES_UNAVAILABLE',requestId}); return; }
+              json(res,200,await opts.nativeData.readWorkspaceFiles(Object.fromEntries(reqUrl.searchParams))); return;
+            }
+            if (url === '/api/workspace/preview') {
+              const path=(reqUrl.searchParams.get('path')??'').trim(),revision=(reqUrl.searchParams.get('revision')??'').trim();
+              if (!path) { json(res,400,{error:'WORKSPACE_PATH_REQUIRED',requestId}); return; }
+              if (!opts.nativeData.readWorkspaceFile) { json(res,503,{error:'WORKSPACE_PREVIEW_UNAVAILABLE',requestId}); return; }
+              json(res,200,await opts.nativeData.readWorkspaceFile({path,revision})); return;
+            }
+            if (url === '/api/shihai/learning') {
+              if (!opts.nativeData.readLearningState) { json(res,503,{error:'LEARNING_STATE_UNAVAILABLE',requestId}); return; }
+              json(res,200,await opts.nativeData.readLearningState()); return;
+            }
+            if (req.method !== 'POST') { json(res,405,{error:'METHOD_NOT_ALLOWED',requestId}); return; }
+            if (!opts.nativeData.decideSkill) { json(res,503,{error:'SKILL_DECISION_UNAVAILABLE',requestId}); return; }
+            if (!(req.headers['content-type']??'').toLowerCase().startsWith('application/json')) { json(res,400,{error:'JSON_REQUIRED',requestId}); return; }
+            const body=await requestBody(req);
+            if (!['approve','retire'].includes(String(body.action)) || typeof body.targetId!=='string' || !/^[a-f\d]{64}$/i.test(body.targetId) || typeof body.expectedVersion!=='string' || !/^[a-f\d]{64}$/i.test(body.expectedVersion)) { json(res,400,{error:'SKILL_DECISION_INVALID',requestId}); return; }
+            json(res,200,await opts.nativeData.decideSkill(body as {action:'approve'|'retire';targetId:string;expectedVersion:string})); return;
+          }
           if (url === '/' || url === '/index.html') {
             text(res, 200, SHELL);
+          } else if (opts.nativeData && url === '/fishbrain/settings') {
+            if(!opts.nativeData.allowed()){text(res,403,'鱼脑设置仅在本机可用');return;}
+            text(res,200,SETTINGS_HTML);
+          } else if (opts.nativeData && url === '/fishbrain-settings.js' && opts.settingsBundlePath) {
+            if(!opts.nativeData.allowed()||!existsSync(opts.settingsBundlePath)){text(res,404,'not found','text/javascript; charset=utf-8');return;}
+            text(res,200,readFileSync(opts.settingsBundlePath,'utf8'),'text/javascript; charset=utf-8');
+          } else if (opts.nativeData && url === '/fishbrain-settings.css' && opts.settingsStylePath) {
+            if(!opts.nativeData.allowed()||!existsSync(opts.settingsStylePath)){text(res,404,'not found','text/css; charset=utf-8');return;}
+            text(res,200,readFileSync(opts.settingsStylePath,'utf8'),'text/css; charset=utf-8');
           } else if (url === '/panel') {
             const body = opts.statusHtml ? await opts.statusHtml() : null;
             text(
@@ -517,19 +665,77 @@ export async function startStarServer(
               return;
             }
             text(res, 200, readFileSync(opts.bundlePath, 'utf8'), 'text/javascript; charset=utf-8');
+          } else if (opts.nativeData && url === '/api/settings/state') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'鱼脑设置仅在本机可用'});return;}
+            json(res,200,{config:opts.nativeData.readSettings()});
+          } else if (opts.nativeData && url === '/api/webui/providers/world%3Afishtools/panels/settings/state' && req.method === 'POST') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'鱼脑设置仅在本机可用'});return;}
+            json(res,200,{config:opts.nativeData.readSettings()});
+          } else if (opts.nativeData && url === '/api/config' && req.method === 'POST') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'鱼脑设置仅在本机可用'});return;}
+            const body=await requestBody(req), payload=Buffer.from(JSON.stringify(body));
+            const result=await new Promise<{status:number;body:string}>((resolve,reject)=>{
+              const upstream=coreRequest(opts.nativeData!.coreConfigUrl??'http://127.0.0.1:17788/api/config',{method:'POST',headers:{'Content-Type':'application/json','Content-Length':String(payload.length),'Origin':'http://127.0.0.1:17788'}},response=>{const chunks:Buffer[]=[];response.on('data',chunk=>chunks.push(Buffer.from(chunk)));response.on('end',()=>resolve({status:response.statusCode??502,body:Buffer.concat(chunks).toString('utf8')}));});
+              upstream.on('error',reject);upstream.end(payload);
+            });
+            let answer:any;try{answer=JSON.parse(result.body);}catch{answer={error:'设置保存失败'};}
+            res.writeHead(result.status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(answer));
+          } else if (opts.nativeData && url === '/api/settings/save' && req.method === 'POST') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'鱼脑设置仅在本机可用'});return;}
+            const body=await requestBody(req), values=body.values;
+            if(!values||typeof values!=='object'||Array.isArray(values)){json(res,400,{error:'设置内容无效'});return;}
+            const payload=Buffer.from(JSON.stringify({group:'world:fishtools.native',values}));
+            const result=await new Promise<{status:number;body:string}>((resolve,reject)=>{
+              const upstream=coreRequest(opts.nativeData!.coreConfigUrl??'http://127.0.0.1:17788/api/config',{method:'POST',headers:{'Content-Type':'application/json','Content-Length':String(payload.length),'Origin':'http://127.0.0.1:17788'}},response=>{const chunks:Buffer[]=[];response.on('data',chunk=>chunks.push(Buffer.from(chunk)));response.on('end',()=>resolve({status:response.statusCode??502,body:Buffer.concat(chunks).toString('utf8')}));});
+              upstream.on('error',reject);upstream.end(payload);
+            });
+            let answer:any;try{answer=JSON.parse(result.body);}catch{answer={error:'设置保存失败'};}
+            if(result.status<200||result.status>=300){json(res,result.status,answer);return;}
+            json(res,200,{ok:true,config:opts.nativeData.readSettings()});
+          } else if (opts.nativeData && url === '/api/delta') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'星图仅在本机可用'});return;}
+            json(res,200,{maxT:0,entries:[]});
+          } else if (opts.nativeData && url === '/api/graph') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'星图仅在本机可用'});return;}
+            const filters=Object.fromEntries(reqUrl.searchParams);
+            const limit=filters.limit===undefined?opts.nativeData.readSettings().starLimit:Number(filters.limit);
+            const value=await opts.nativeData.readGraph({...filters,limit});
+            json(res,200,nativeGraphData(value));
           } else if (url === '/api/graph') {
             json(res, 200, readGraphData(opts.memDir));
           } else if (url === '/api/status') {
+            if(opts.nativeData){
+              if(!opts.nativeData.allowed()){json(res,403,{error:'鱼脑状态仅在本机可用',requestId});return;}
+              if(!opts.nativeData.readDiagnostics){json(res,503,{error:'FISHBRAIN_DIAGNOSTICS_UNAVAILABLE',requestId});return;}
+              const diagnostics=nativeDiagnostics(await opts.nativeData.readDiagnostics());
+              const readable=diagnostics.catalog.state==='READY'&&diagnostics.worker.state==='READY'&&diagnostics.ledger.pendingSegments===0;
+              json(res,200,{mind:[],goals:[],notes:[],memory:{state:readable?'READY':'UNAVAILABLE',rows:null,visible:null},diagnostics,requestId});return;
+            }
             json(res, 200, readStatusData(opts.memDir));
           } else if (url === '/api/memory') {
+            if(opts.nativeData){
+              if(!opts.nativeData.allowed()){json(res,403,{error:'记忆仅在本机可用'});return;}
+              const offset=Math.max(0,Number(reqUrl.searchParams.get('offset')??0)||0),limit=Math.min(400,Math.max(1,Number(reqUrl.searchParams.get('limit')??120)||120)),region=reqUrl.searchParams.get('region')??'',q=reqUrl.searchParams.get('q')??'';
+              const value=await opts.nativeData.readGraph({action:'page',query:q,region,kind:reqUrl.searchParams.get('kind')??'all',day:reqUrl.searchParams.get('day')??'',offset,pageLimit:limit});
+              json(res,200,{...nativeSnapshot(value),total:value.matchedTotal??value.memoryTotal??value.counts?.total??0,all:value.memoryTotal??value.counts?.total??0,offset,limit,regions:nativeRegions(value),items:(value.items??[]).map(nativeRow)});return;
+            }
             json(res, 200, readMemoryPage(opts.memDir, reqUrl.searchParams));
           } else if (url === '/api/entry') {
+            if(opts.nativeData){if(!opts.nativeData.allowed()){json(res,403,{error:'记忆仅在本机可用'});return;}const value=await opts.nativeData.readGraph({action:'entry',id:reqUrl.searchParams.get('id')??''}),item=value?.item;json(res,200,item?{...nativeSnapshot(value),...nativeRow(item)}:{...nativeSnapshot(value),error:'没有这条记忆'});return;}
             json(res, 200, readOneEntry(opts.memDir, reqUrl.searchParams));
           } else if (url === '/api/meta') {
+            if(opts.nativeData){if(!opts.nativeData.allowed()){json(res,403,{error:'星图仅在本机可用'});return;}const value=await opts.nativeData.readGraph({limit:20}),total=value.counts?.total??0;json(res,200,{files:{},counts:{rows:total,visible:total,merged:0,hidden:0,degraded:0},builtAt:new Date().toISOString()});return;}
             json(res, 200, readMetaData(opts.memDir));
           } else if (url === '/api/cluster') {
+            if(opts.nativeData){
+              if(!opts.nativeData.allowed()){json(res,403,{error:'记忆仅在本机可用'});return;}
+              const region=reqUrl.searchParams.get('region')??'',offset=Math.max(0,Number(reqUrl.searchParams.get('offset')??0)||0),limit=Math.min(400,Math.max(1,Number(reqUrl.searchParams.get('limit')??120)||120));
+              const value=await opts.nativeData.readGraph({action:'page',region,offset,pageLimit:limit});
+              json(res,200,nativeClusterData(value,region,offset,limit));return;
+            }
             json(res, 200, readCluster(opts.memDir, reqUrl.searchParams));
           } else if (url === '/api/runtime') {
+            if(opts.nativeData){if(!opts.nativeData.allowed()){json(res,403,{error:'鱼脑状态仅在本机可用'});return;}json(res,200,{world:{mode:'integrated'}});return;}
             const snapshot = readRuntime(opts.memDir, `${opts.memDir}/../../data`) as Record<string, unknown>;
             let world: Record<string, unknown> | null = null;
             try {
@@ -538,6 +744,9 @@ export async function startStarServer(
               world = null;
             }
             json(res, 200, { ...snapshot, world });
+          } else if (opts.nativeData && url === '/api/delta') {
+            if(!opts.nativeData.allowed()){json(res,403,{error:'星图仅在本机可用'});return;}
+            json(res,200,{maxT:0,entries:[]});
           } else if (url === '/api/delta') {
             const since = Number(reqUrl.searchParams.get('since') ?? '0') || 0;
             json(res, 200, readDelta(opts.memDir, since, Number(reqUrl.searchParams.get('limit') ?? '200') || 200));
@@ -545,7 +754,11 @@ export async function startStarServer(
             text(res, 404, 'not found');
           }
         } catch (err) {
-          json(res, 500, { error: String((err as Error)?.message ?? err) });
+          const code=safeErrorCode(err);
+          opts.log?.(`[鱼脑·API] request ${requestId} failed ${code}`);
+          let diagnostics;
+          try{if(opts.nativeData?.allowed()&&opts.nativeData.readDiagnostics)diagnostics=nativeDiagnostics(await opts.nativeData.readDiagnostics());}catch{}
+          json(res,500,{error:code,requestId,...(diagnostics?{diagnostics}:{})});
         }
       });
       // listen 是异步的：必须等到 listening 才认为成功，

@@ -16,9 +16,9 @@
  *
  * 纯 ESM TypeScript、零依赖。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { writeTextAtomic, type Entry } from './store.ts';
+import { join } from 'node:path';
+import { type Entry } from './store.ts';
+import {readEntriesSnapshot,transactEntries} from './txn.ts';
 
 export type VisualKind = 'sticker' | 'image';
 export type VisualAction = 'picked' | 'viewed' | 'kept' | 'received';
@@ -43,8 +43,7 @@ export type VisualRecord = {
   mood?: string;
 };
 
-const MAX_RECORDS = 1200;
-const MAX_CONTEXT = 40;
+const MAX_CONTEXT = 80;
 
 export function visualFile(memoryDir: string): string {
   return join(memoryDir, 'visual.jsonl');
@@ -86,41 +85,20 @@ export function foldVisual(list: VisualRecord[]): VisualRecord[] {
 }
 
 export function loadVisual(file: string): VisualRecord[] {
-  if (!existsSync(file)) return [];
   const out: VisualRecord[] = [];
-  let raw = '';
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return [];
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s) continue;
-    try {
-      out.push(JSON.parse(s) as VisualRecord);
-    } catch {
-      /* 坏行跳过 */
-    }
+  for(const value of readEntriesSnapshot(file).entries) {
+    if(typeof value.kind==='string'&&typeof value.t==='string')out.push(value as unknown as VisualRecord);
   }
   return foldVisual(out);
 }
 
-/** 追加一条记录（调用方保证 seen 语义：单次就是 1）。超过 MAX_RECORDS 时重写成折叠后的最新版。 */
+/** 事务追加一条原始记录；读取时折叠，物理保留策略须另走可恢复迁移。 */
 export function appendVisual(file: string, rec: VisualRecord): void {
-  const dir = dirname(file);
-  if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-  appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8');
-  // 粗治理：行数太多就折叠重写（不是删信息，是合并重复；保留 MAX_RECORDS 条最近的）
-  try {
-    const total = Number(readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length);
-    if (total > MAX_RECORDS * 1.5) {
-      const folded = loadVisual(file).slice(0, MAX_RECORDS);
-      writeTextAtomic(file, folded.map((r) => JSON.stringify(r)).join('\n') + '\n');
-    }
-  } catch {
-    /* 治理失败不影响追加 */
-  }
+  const suffix=Buffer.from(JSON.stringify(rec)+'\n','utf8');
+  transactEntries(file,snapshot=>{
+    const base=snapshot.rawBytes;
+    return{raw:Buffer.concat([base,base.length&&base.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0),suffix])};
+  });
 }
 
 /** 折叠后的记录 → 可检索的记忆条目（region='visual'）。 */

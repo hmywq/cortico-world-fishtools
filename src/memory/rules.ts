@@ -108,7 +108,7 @@ export function clearRulesCache(): void {
  */
 export function formatRulesDigest(rules: Rule[], maxChars = 1200): string {
   if (!rules || !rules.length) return '';
-  const head = '【铁律 · 必须遵守（跟话题无关，每次开口都算）】';
+  const head = '【会话与记忆核对】';
   const tail = '（要改去 memory/rules.md；查全部用 fish_memory(query="规矩")）';
   const lines: string[] = [head];
   let used = head.length + tail.length + 2;
@@ -142,7 +142,7 @@ export function matchRules(rules: Rule[], text: string): Rule[] {
 /** 命中时的细节块（比常驻块更具体，用来「把话说清楚」）。 */
 export function formatRuleAlert(hits: Rule[]): string {
   if (!hits || !hits.length) return '';
-  const lines = ['【铁律提醒（这几条必须守住）】'];
+  const lines = ['【相关记录】'];
   for (const r of hits) lines.push(`- ${r.text}`);
   return lines.join(String.fromCharCode(10));
 }
@@ -158,7 +158,7 @@ export function formatRuleAlert(hits: Rule[]): string {
 export function isRuleAlertText(text: string): boolean {
   const s = String(text || '');
   if (!s) return false;
-  if (s.includes('铁律提醒（这几条必须守住）')) return true;
-  if (s.includes('铁律 · 必须遵守')) return true;
+  if (s.includes('【相关记录】') || s.includes('【会话与记忆核对】')) return true;
+  if (s.includes('铁律提醒（这几条必须守住）') || s.includes('铁律 · 必须遵守')) return true;
   return false;
 }

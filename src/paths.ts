@@ -9,7 +9,7 @@
  *      但不会因为路径不存在把整个扩展拖崩。
  */
 import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -121,9 +121,12 @@ export function isDegradedMemoryDir(memoryDir: string): boolean {
   if (memoryDir === FALLBACK_MEMORY_DIR) return true;
   // 落到扩展自身安装目录里也算降级（说明没找到 Coo 树）
   try {
-    return resolve(memoryDir).startsWith(resolve(HERE)) || /node_modules|extensions[\\/]local/i.test(memoryDir) === false
-      ? memoryDir === FALLBACK_MEMORY_DIR
-      : false;
+    const target = resolve(memoryDir);
+    const rel = relative(resolve(HERE), target);
+    if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) return true;
+    return process.platform === 'win32'
+      ? target.toLowerCase() === resolve(FALLBACK_MEMORY_DIR).toLowerCase()
+      : target === resolve(FALLBACK_MEMORY_DIR);
   } catch {
     return false;
   }

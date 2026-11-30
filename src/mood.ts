@@ -222,7 +222,8 @@ function decayCurrent(
   return { mood: mood.slice(0, 20), kind, intensity };
 }
 
-const DEFAULT_FALLBACK = '心情：说不上来 —— 最近没什么事，先安静待着。';
+// 2026-11-11 与 renderMoodLine 同口径：不给情绪名和分数，只说「这会儿什么状态」。
+const DEFAULT_FALLBACK = '这会儿说不上来，最近没什么事，先安静待着。';
 
 /** 从任意输入里抠一个能当标签的词；抠不出返回空串。 */
 function pickLabel(input: unknown): string {
@@ -246,7 +247,7 @@ function pickLabel(input: unknown): string {
 export function fallbackMood(input?: unknown): string {
   try {
     const label = pickLabel(input);
-    if (label) return `心情：${label}　（还没什么根据，先记一笔，不空着。）`;
+    if (label) return `这会儿${label}，还没什么根据，先记一笔。`;
     return DEFAULT_FALLBACK;
   } catch {
     return DEFAULT_FALLBACK;

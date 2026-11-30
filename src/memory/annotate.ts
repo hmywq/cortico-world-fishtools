@@ -15,9 +15,8 @@
  *
  * 纯 ESM TypeScript、零依赖。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { writeTextAtomic } from './store.ts';
+import { join } from 'node:path';
+import {readEntriesSnapshot,transactEntries} from './txn.ts';
 
 export type Annotation = {
   /** 对应的记忆 id（稳定键） */
@@ -33,7 +32,6 @@ export type Annotation = {
 };
 
 const MAX_TEXT = 80;
-const MAX_LINES = 800;
 
 export function annotationsFile(memoryDir: string): string {
   return join(memoryDir, 'annotations.jsonl');
@@ -46,18 +44,8 @@ function clip(s: string, n = MAX_TEXT): string {
 
 /** 读 + 折叠：同 (entryId, by, tag) 只留最新一条。 */
 export function loadAnnotations(file: string): Annotation[] {
-  if (!existsSync(file)) return [];
-  const raw = readFileSync(file, 'utf8');
   const map = new Map<string, Annotation>();
-  for (const line of raw.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s) continue;
-    let a: Annotation;
-    try {
-      a = JSON.parse(s) as Annotation;
-    } catch {
-      continue; // 坏行跳过
-    }
+  for(const a of readEntriesSnapshot(file).entries as Annotation[]) {
     if (!a || !a.entryId || !a.text) continue;
     const k = `${a.entryId}|${a.by}|${a.tag || ''}`;
     const prev = map.get(k);
@@ -71,8 +59,6 @@ export function appendAnnotation(file: string, a: Annotation): boolean {
   const entryId = String(a.entryId || '').trim();
   const text = clip(a.text);
   if (!entryId || text.length < 2) return false;
-  const dir = dirname(file);
-  if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
   const rec: Annotation = {
     entryId,
     text,
@@ -80,17 +66,13 @@ export function appendAnnotation(file: string, a: Annotation): boolean {
     at: a.at || new Date().toISOString(),
     tag: a.tag ? String(a.tag).slice(0, 16) : undefined,
   };
-  appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8');
-  // 粗治理：行太多就折叠重写（合并重复，不丢信息）
-  try {
-    const n = readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length;
-    if (n > MAX_LINES * 1.5) {
-      const kept = loadAnnotations(file).slice(0, MAX_LINES);
-      writeTextAtomic(file, kept.map((x) => JSON.stringify(x)).join('\n') + '\n');
-    }
-  } catch {
-    /* 治理失败不影响主流程 */
-  }
+  // Keep the source log intact. Logical folding belongs to the read view;
+  // destructive retention needs its own recoverable migration protocol.
+  transactEntries(file,snapshot=>{
+    const base=snapshot.rawBytes;
+    const separator=base.length&&base.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0);
+    return {raw:Buffer.concat([base,separator,Buffer.from(JSON.stringify(rec)+'\n','utf8')])};
+  });
   return true;
 }
 

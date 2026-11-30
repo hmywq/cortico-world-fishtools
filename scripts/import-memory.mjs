@@ -15,6 +15,7 @@
  * 说明：**不动你的 md**，只读；写只写 entries.jsonl 和一个导入报告。
  */
 import { readdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { join, basename } from 'node:path';
 
 const argv = process.argv.slice(2);
@@ -137,17 +138,15 @@ if (!uniq.length) {
 }
 
 const ENTRIES = join(MEM, 'entries.jsonl');
+const store = await import(new URL('../src/memory/store.ts', import.meta.url).href);
 if (existsSync(ENTRIES)) {
   copyFileSync(ENTRIES, ENTRIES + '.bak-import-' + new Date().toISOString().replace(/[:.]/g, '-'));
-  const old = readFileSync(ENTRIES, 'utf8').split(/\r?\n/).filter(Boolean);
-  const oldIds = new Set();
-  for (const l of old) { try { const o = JSON.parse(l); if (o.id) oldIds.add(o.id); } catch { /* 坏行不管 */ } }
-  const add = uniq.filter((e) => !oldIds.has(e.id));
-  writeFileSync(ENTRIES, old.concat(add.map((e) => JSON.stringify(e))).join(NL) + NL, 'utf8');
-  console.log(`已追加 ${add.length} 条（原有 ${old.length} 条，重复跳过 ${uniq.length - add.length} 条）`);
+  // COO-DATA-001：导入也走 appendEntries 的跨进程事务（保留坏行、按 id 判重）。
+  const r = store.appendEntries(ENTRIES, uniq, { batch: 'import-memory' });
+  console.log(`已追加 ${r.added} 条（重复/合并跳过 ${uniq.length - r.added} 条）`);
 } else {
-  writeFileSync(ENTRIES, uniq.map((e) => JSON.stringify(e)).join(NL) + NL, 'utf8');
-  console.log(`新建 entries.jsonl，写入 ${uniq.length} 条`);
+  const r = store.appendEntries(ENTRIES, uniq, { batch: 'import-memory' });
+  console.log(`新建 entries.jsonl，写入 ${r.added} 条`);
 }
 const report = join(MEM, `导入报告-${new Date().toISOString().slice(0, 10)}.md`);
 writeFileSync(report, [

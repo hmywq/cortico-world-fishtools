@@ -20,6 +20,7 @@ import { buildAdjacency, personalizedPageRank, spreadBonus } from './graph.ts';
 import type { Edge } from './graph.ts';
 import type { Entry } from './store.ts';
 import { normalizeLevel } from './store.ts';
+import { createHash } from 'node:crypto';
 
 const W_LEVEL: Record<string, number> = { core: 10, important: 3, normal: 1 };
 const TAU_DAYS: Record<string, number> = { core: 365, important: 30, normal: 7 };
@@ -30,7 +31,19 @@ export type SearchIndex = {
   adj: Map<string, { to: string; w: number }[]>;
   byId: Map<string, Entry>;
   names: string[];
+  /** Captured at build time, independent of later mutations of byId objects. */
+  sourceRevision: string;
 };
+
+export function lexicalRevision(entries: Entry[]): string {
+  return createHash('sha256').update(JSON.stringify(entries.map((e) => [e.id, e.text, e.tags ?? [], e.src?.chat ?? '']))).digest('hex');
+}
+
+export function currentSearchIndex(entries: Entry[], cached?: SearchIndex): SearchIndex {
+  const available=entries.filter(e=>!e.invalid&&!e.hidden);
+  return cached && cached.byId.size===available.length && cached.sourceRevision===lexicalRevision(available)
+    ? cached : buildSearchIndex(available);
+}
 
 export type Hit = {
   id: string;
@@ -133,7 +146,7 @@ export function buildSearchIndex(entries: Entry[]): SearchIndex {
     if (tag.length >= 2 && tag.length <= 4 && !/^\d+$/.test(tag)) names.push(tag);
   }
 
-  return { bm25, adj: buildAdjacency(edges), byId, names };
+  return { bm25, adj: buildAdjacency(edges), byId, names, sourceRevision: lexicalRevision(valid) };
 }
 
 /**
@@ -146,7 +159,7 @@ export function buildSearchIndex(entries: Entry[]): SearchIndex {
  * 排序变成「内容 + 时间」的纯函数，同一 query 连跑结果一致。
  * 想回到旧行为传 `deterministic:false`（`ignoreHistory:false`）。
  */
-function nodeWeight(e: Entry, now: number, ownerId?: string, opts?: { ignoreHistory?: boolean }): number {
+export function nodeWeight(e: Entry, now: number, ownerId?: string, opts?: { ignoreHistory?: boolean }): number {
   const lv = normalizeLevel(e.level);
   const tau = TAU_DAYS[lv] ?? 7;
   const anchor = opts?.ignoreHistory === false ? e.lastHitAt || e.t : e.t;
@@ -163,13 +176,13 @@ function nodeWeight(e: Entry, now: number, ownerId?: string, opts?: { ignoreHist
 }
 
 /** 反向抑制：负面情绪且命中 ≥6，事实/关系类豁免（08 §7）。 */
-function suppressFactor(e: Entry): number {
+export function suppressFactor(e: Entry): number {
   if (e.region === 'fact' || e.region === 'relation') return 1;
   return e.valence < 0 && e.hits >= 6 ? 0.6 : 1;
 }
 
 /** 确定性抖动：hash(query + 分钟桶) → 0.97~1.03，可复现。 */
-function jitterOf(query: string, bucket: number): number {
+export function jitterOf(query: string, bucket: number): number {
   let h = 2166136261;
   const s = query + '|' + bucket;
   for (let i = 0; i < s.length; i++) {
@@ -196,7 +209,7 @@ export function stableKey(h: { t?: string; id?: string }): string {
 }
 
 /** 排序：分数降序 → **稳定键升序**（2026-10-30 R1：同分不许靠输入顺序/命中历史决定名次）。 */
-function sortByFinal(hits: Hit[]): void {
+export function sortByFinal(hits: Hit[]): void {
   hits.sort((a, b) => {
     const d = (Number(b.final) || 0) - (Number(a.final) || 0);
     if (d !== 0) return d;
@@ -212,7 +225,7 @@ function sortByFinal(hits: Hit[]): void {
  * @param query 用户问题
  * @param opts { now, ownerId, minScore=0.25, topK=4, region? }
  */
-export function search(entries: Entry[], query: string, opts?: { now?: number; ownerId?: string; minScore?: number; topK?: number; index?: SearchIndex; deterministic?: boolean; includeNotes?: boolean }): Hit[] {
+export function search(entries: Entry[], query: string, opts?: { now?: number; ownerId?: string; minScore?: number; topK?: number; index?: SearchIndex; deterministic?: boolean; includeNotes?: boolean; perRegionLimit?: number; distinctBy?: (hit: Hit) => string; excludeIds?: ReadonlySet<string> }): Hit[] {
   const now = opts?.now ?? Date.now();
   // 🟢 2026-10-31（检索地基修复①）：门槛自适应。seed = 0.35·lex（无向量 cos 恒 0），
   // 旧固定阈值 0.25 要求 lex≥0.71 才过线（还没算衰减）——实测 88% 检索空手的数学根源。
@@ -220,8 +233,12 @@ export function search(entries: Entry[], query: string, opts?: { now?: number; o
   const hasVec = entries.some((e) => Array.isArray(e.vec) && e.vec.length > 0);
   const minScore = opts?.minScore ?? (hasVec ? 0.25 : 0.1);
   const topK = opts?.topK ?? 4;
-  const index = opts?.index ?? buildSearchIndex(entries);
+  const available = entries.filter((e) => !e.invalid && !e.hidden);
+  // The caller's current view is authoritative. A cached index may predate a
+  // correction or have been built for a wider pool, so it cannot grant membership.
+  const index = currentSearchIndex(available,opts?.index);
   if (!query || index.byId.size === 0) return [];
+  const eligible = opts?.excludeIds?.size ? available.filter(e=>!opts.excludeIds!.has(e.id)) : available;
   // 🔴 2026-10-30（R1）：默认确定性排序 —— 命中历史与分钟桶都不参与。
   // `FISH_NONDET=1` 是给对照实验/A-B 用的逃生门（复现旧口径："lastHitAt 参与排序"）。
   const deterministic = process.env.FISH_NONDET === '1' ? false : opts?.deterministic !== false;
@@ -230,7 +247,7 @@ export function search(entries: Entry[], query: string, opts?: { now?: number; o
 
   // ① region 判定：用 query 里的关键词粗判
   const regionHint = guessQueryRegion(query);
-  const pool = regionHint ? [...index.byId.values()].filter((e) => e.region === regionHint) : [];
+  const pool = regionHint ? eligible.filter((e) => e.region === regionHint) : [];
   const useRegion = pool.length >= 3;
 
   // ② 收窄：W9 起 region 只做加权（regionBoost），不再做硬预过滤 ——
@@ -238,11 +255,15 @@ export function search(entries: Entry[], query: string, opts?: { now?: number; o
   //    opts.regionUnion 缺省即视为 true（改的是默认行为，靠 cfg 里的 memory.recall.regionUnion 关掉）。
   // 2026-10-30（方案①）：notes 不进候选池（除非 query 明确在问笔记）—— 它们已在前缀里，不再抢检索位。
   const wantNotes = opts?.includeNotes ?? notesWanted(query);
-  const candidates = wantNotes ? [...index.byId.values()] : [...index.byId.values()].filter((e) => !isNoteEntry(e));
+  const candidates = wantNotes ? eligible : eligible.filter((e) => !isNoteEntry(e));
   const candIds = new Set(candidates.map((e) => e.id));
 
   // ③ 种子分：lex 为主（无向量 → cos=0）
-  const lexHits = searchBm25(index.bm25, query, Math.max(50, topK * 10));
+  // Visibility removes candidates before normalization/top-K, while n, df, tf
+  // and avgLen retain the full authorized corpus statistics. Never mutate the
+  // shared index or rebuild it from this request's visible-record subset.
+  const bm25 = opts?.excludeIds?.size ? {...index.bm25,docs:index.bm25.docs.filter(doc=>!opts.excludeIds!.has(doc.id))} : index.bm25;
+  const lexHits = searchBm25(bm25, query, Math.max(50, topK * 10));
   const lexMap = new Map(lexHits.map((h) => [h.id, h.score]));
 
   const scored: Hit[] = [];
@@ -310,10 +331,16 @@ export function search(entries: Entry[], query: string, opts?: { now?: number; o
   sortByFinal(scored);
   const out: Hit[] = [];
   const regionCount = new Map<string, number>();
+  const perRegionLimit = opts?.perRegionLimit ?? 2;
+  if(!Number.isInteger(perRegionLimit)||perRegionLimit<1)throw Error('INVALID_REGION_LIMIT');
+  const distinct = new Set<string>();
   for (const h of scored) {
     if (h.final < minScore) continue;
     const rc = regionCount.get(h.region) ?? 0;
-    if (rc >= 2) continue;
+    if (rc >= perRegionLimit) continue;
+    const key = opts?.distinctBy?.(h) ?? h.id;
+    if(distinct.has(key))continue;
+    distinct.add(key);
     regionCount.set(h.region, rc + 1);
     out.push(h);
     if (out.length >= topK) break;

@@ -4,7 +4,7 @@
  * 为什么搬：今晚修的 link/erase/fade 三个 bug，根子都是"数据在别人包里，我们只能自己重放 journal"，
  * 重放就会漏 op。搬过来之后 `journal.jsonl` 由这一个类统一读写，不再有第二套重放。
  *
- * 改动范围：**只有 import 路径**（`./types.ts` → `./shihaitypes.ts`）；落盘格式、op 语义、逻辑一行未动。
+ * 0.4：保留原op格式，写入采用共享锁/CAS；重放不写源日志，双向连线与删除清理批量提交。
  */
 /**
  * 识海的落盘：追加式日志 + 内存重放。
@@ -24,10 +24,11 @@
  *   attention    心光登记表整表快照（很小，直接覆盖）
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AnchorTie, AttentionEntry, Confidence, Link, LinkBasis, MeaningNote, Memory, MemoryKind } from './shihaitypes.ts';
 import { LINK_BASIS, MEMORY_KINDS } from './shihaitypes.ts';
+import {readEntriesSnapshot,snapshotFromBytes,transactEntries,sha256,type Snapshot} from './txn.ts';
 
 type Op =
   | { op: 'add'; m: Memory }
@@ -88,7 +89,6 @@ export interface AttentionConfig {
 export type AttentionVia = AttentionEntry['via'];
 
 const JOURNAL = 'journal.jsonl';
-const COMPACT_AT = 4000;
 /** 注意的半衰期（小时）：六小时后显著度减半。 */
 const ATTENTION_HALF_LIFE_H = 6;
 
@@ -118,6 +118,7 @@ export class Store {
   private anchorDocs = new Map<string, string>();
   private handles = new Set<string>();
   private lines = 0;
+  private revision = sha256(Buffer.alloc(0));
 
   constructor(dataDir: string, now: () => string, cfg: () => AttentionConfig, opts?: { subdir?: string }) {
     // subdir 让一个部署挂多档（一人一档一个目录），默认仍是老地方，旧数据不用搬。
@@ -130,20 +131,26 @@ export class Store {
   /** 读日志重建状态；文件不存在就是空库。坏行跳过并计数。 */
   load(): { memories: number; broken: number } {
     if (!existsSync(this.dir)) mkdirSync(this.dir, { recursive: true });
+    return this.restore(readEntriesSnapshot(this.file));
+  }
+
+  /** Replay an already captured journal without filesystem locks, recovery or writes. */
+  loadBytes(bytes: Buffer): { memories: number; broken: number } {
+    return this.restore(snapshotFromBytes(this.file, bytes));
+  }
+
+  private restore(snapshot: Snapshot): { memories: number; broken: number } {
     this.memories.clear();
     this.attention.clear();
     this.anchorDocs.clear();
     this.handles.clear();
     this.lines = 0;
-    if (!existsSync(this.file)) return { memories: 0, broken: 0 };
-    const raw = readFileSync(this.file, 'utf8');
-    let broken = 0;
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      this.lines += 1;
+    this.revision=snapshot.revision;
+    let broken = snapshot.badLineBytes.length;
+    this.lines=snapshot.entries.length+broken;
+    for (const row of snapshot.entries) {
       try {
-        this.replay(JSON.parse(trimmed) as Op);
+        this.replay(row as unknown as Op);
       } catch {
         broken += 1;
       }
@@ -203,7 +210,7 @@ export class Store {
           m.links = [];
           m.anchors = [];
         }
-        if (this.attention.delete(op.id)) this.persistAttention();
+        this.attention.delete(op.id);
         return;
       }
       case 'recall': {
@@ -259,11 +266,21 @@ export class Store {
   }
 
   private append(op: Op): void {
-    if (!existsSync(this.dir)) mkdirSync(this.dir, { recursive: true });
-    appendFileSync(this.file, `${JSON.stringify(op)}\n`, 'utf8');
-    this.lines += 1;
-    this.replay(op);
-    if (this.lines >= COMPACT_AT) this.compact();
+    this.appendMany([op]);
+  }
+
+  private appendMany(ops: Op[]): void {
+    const captured=JSON.parse(JSON.stringify(ops)) as Op[];
+    try{
+      const result=transactEntries(this.file,snapshot=>{
+        const separator=snapshot.bytes&&snapshot.rawBytes.at(-1)!==10?Buffer.from('\n'):Buffer.alloc(0);
+        return{raw:Buffer.concat([snapshot.rawBytes,separator,Buffer.from(captured.map(op=>JSON.stringify(op)).join('\n')+'\n')])};
+      },{expectRevision:this.revision});
+      this.revision=result.revision;
+    }catch(error){this.load();throw error;}
+    // Replay only the committed captured values. Automatic compaction must not
+    // turn a successful operation into a retryable error after its commit.
+    this.lines+=captured.length;for(const op of captured)this.replay(op);
   }
 
   private persistAttention(): void {
@@ -284,10 +301,9 @@ export class Store {
     for (const [name, text] of this.anchorDocs) ops.push({ op: 'anchordoc', name, text, ts: this.now() });
     const entries = [...this.attention.values()];
     if (entries.length) ops.push({ op: 'attention', entries });
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, ops.map((o) => JSON.stringify(o)).join('\n') + (ops.length ? '\n' : ''), 'utf8');
-    renameSync(tmp, this.file);
-    this.lines = ops.length;
+    const known=new Set(['add','meaning','link','unlink','fade','erase','recall','consolidate','anchor','recollect','mood','anchordoc','attention']);
+    const result=transactEntries(this.file,snapshot=>({entries:[...ops,...snapshot.entries.filter(row=>!known.has(String(row.op)))]}),{expectRevision:this.revision});
+    this.revision=result.revision;this.lines=result.entries.length+readEntriesSnapshot(this.file).badLineBytes.length;
     return before - ops.length;
   }
 
@@ -381,16 +397,14 @@ export class Store {
     const a = this.memories.get(from);
     const b = this.memories.get(to);
     if (!a || !b || a.deleted || b.deleted) return null;
-    this.append({ op: 'link', id: from, to, basis, cred, weight, ts: this.now() });
-    this.append({ op: 'link', id: to, to: from, basis, cred, weight, ts: this.now() });
+    const ts=this.now();this.appendMany([{op:'link',id:from,to,basis,cred,weight,ts},{op:'link',id:to,to:from,basis,cred,weight,ts}]);
     return this.memories.get(from) ?? null;
   }
 
   removeLink(from: string, to: string): boolean {
     const a = this.memories.get(from);
     if (!a || !a.links.some((l) => l.to === to)) return false;
-    this.append({ op: 'unlink', id: from, to, ts: this.now() });
-    this.append({ op: 'unlink', id: to, to: from, ts: this.now() });
+    const ts=this.now();this.appendMany([{op:'unlink',id:from,to,ts},{op:'unlink',id:to,to:from,ts}]);
     return true;
   }
 
@@ -406,13 +420,14 @@ export class Store {
   erase(id: string): boolean {
     const m = this.memories.get(id);
     if (!m || m.deleted) return false;
+    const ops:Op[]=[],ts=this.now();
     for (const other of this.memories.values()) {
       if (other.deleted) continue;
       if (other.links.some((l) => l.to === id)) {
-        this.append({ op: 'unlink', id: other.id, to: id, ts: this.now() });
+        ops.push({op:'unlink',id:other.id,to:id,ts});
       }
     }
-    this.append({ op: 'erase', id, ts: this.now() });
+    ops.push({op:'erase',id,ts});this.appendMany(ops);
     return true;
   }
 
@@ -559,17 +574,7 @@ export class Store {
    * 工作日志页用它：它要的是「哪天做了什么」，不是重建后的状态。
    */
   recentOps(limit = 600): Op[] {
-    if (!existsSync(this.file)) return [];
-    const lines = readFileSync(this.file, 'utf8').split('\n').filter(Boolean);
-    const out: Op[] = [];
-    for (const line of lines.slice(-limit)) {
-      try {
-        out.push(JSON.parse(line) as Op);
-      } catch {
-        /* 坏行跳过：体检里另有统计 */
-      }
-    }
-    return out;
+    return readEntriesSnapshot(this.file).entries.slice(-Math.max(0,limit)) as unknown as Op[];
   }
 
   /** 日志文件绝对路径（导出原始日志用）。 */
@@ -605,11 +610,12 @@ export class Store {
 
   clear(): string {
     const n = this.live().length;
+    const result=transactEntries(this.file,()=>({entries:[]}),{expectRevision:this.revision});
+    this.revision=result.revision;
     this.memories.clear();
     this.attention.clear();
     this.anchorDocs.clear();
     this.handles.clear();
-    writeFileSync(this.file, '', 'utf8');
     this.lines = 0;
     return `已清空 ${n} 条记忆`;
   }

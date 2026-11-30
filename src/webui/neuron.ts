@@ -6,9 +6,9 @@
 import * as THREE from 'three';
 
 /** 节点上限（对应放电纹理的宽度） */
-export const NEURON_MAX = 192;
+export const NEURON_MAX = 1200;
 /** 一棵场里最多画多少个节点（单独放电只覆盖前 NEURON_MAX 个） */
-export const NEURON_GEOM_MAX = 1200;
+export const NEURON_GEOM_MAX = NEURON_MAX;
 
 export interface NeuronSpec {
   center: THREE.Vector3;

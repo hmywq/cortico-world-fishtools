@@ -21,6 +21,8 @@
  * 装饰器（Node 剥离不了这类语法）。
  */
 
+import { scrubSensitive } from './sanitize.ts';
+
 /**
  * 一条原始流水：时间（HH:MM:SS）、说话人、正文（已去掉 `#<消息id>` 前缀）、在文件里的行号（1 起）。
  *
@@ -41,6 +43,12 @@ export type RawLine = {
   spk?: string;
   /** 说话人当时的显示昵称（只用于展示；同名的人会撞，**绝不能拿来判簇**）。 */
   name?: string;
+  /** 文稿转述与实际记录的消息分开，不把标题里提到的人当作原话发言人。 */
+  evidenceKind?: 'raw-message' | 'authored-note';
+  speakerStatus?: 'known' | 'reported' | 'unknown';
+  timeStatus?: 'recorded' | 'section-start';
+  author?: string;
+  speakerOriginal?: string;
 };
 
 /**
@@ -327,12 +335,15 @@ export function parseFlowLines(content: string, opts: { date: string; chat: stri
     const m = FLOW_RE.exec(rawLine);
     if (m) {
       const time = m[1];
-      const speaker = m[2];
+      const speakerOriginal = m[2];
+      const speaker = speakerOriginal.trim() || '未知说话人';
       // 2026-10-31（入库缺口修复）：先剥行尾机器归属标记，再去 `：#<消息id>`（qqbot 标记）。
       // 顺序不能反：标记在正文末尾、消息 id 在开头，各自独立，但先剥标记才能保证正文干净。
       const prov = stripProv(m[3]);
       const text = prov.text.replace(MSGID_RE, '').trim();
-      out.push({ time, speaker, text, line: i + 1, ...prov.prov });
+      out.push({ time, speaker, text, line: i + 1, ...prov.prov, evidenceKind: 'raw-message',
+        speakerStatus: speakerOriginal.trim() ? 'known' : 'unknown', timeStatus: 'recorded',
+        ...(!speakerOriginal.trim() ? { speakerOriginal } : {}) });
       section = null; // 2026-10-30 修复（P0-#1）：流水恢复 → 结束上面的手写小节
       continue;
     }
@@ -341,7 +352,8 @@ export function parseFlowLines(content: string, opts: { date: string; chat: stri
     if (!section) continue;
     const text = freeLineText(rawLine);
     if (!text) continue;
-    out.push({ time: section.time, speaker: section.speaker, text, line: section.line });
+    out.push({ time: section.time, speaker: section.speaker, text, line: section.line,
+      evidenceKind: 'authored-note', speakerStatus: 'reported', timeStatus: 'section-start', author: 'Coo' });
   }
   return out;
 }
@@ -463,6 +475,13 @@ interface MemoryEntry {
     senderId?: string;
     /** 说话人当时的昵称：只用于展示 */
     senderName?: string;
+    evidenceKind?: 'raw-message' | 'authored-note' | 'derived-summary';
+    speakerStatus?: 'known' | 'reported' | 'unknown';
+    timeStatus?: 'recorded' | 'section-start' | 'document-date';
+    author?: string;
+    speakerOriginal?: string;
+    originalText?: string;
+    originalTextRedacted?: boolean;
   };
   level: number; // 记忆层级：1 = 普通流水事实
   weight: number; // 初始权重 1
@@ -507,6 +526,10 @@ export function extractEntries(
   const lenient = opts?.lenient ?? chat === '桌宠';
   const dateCompact = (date.replace(/\D/g, '') || '00000000').padStart(8, '0');
   const chatSlug = slugify(chat);
+  // 明确的派生文档即使含流水排版，也不能靠外观变成独立对话证据。
+  const filename = file.replace(/\\/g, '/').split('/').pop() || '';
+  const derivedDocument = /交接|handoff|session[_-]?state|摘要|日结|summary|索引/i.test(filename)
+    || /^skill(?:\.|$)/i.test(filename) || /(?:^|\/)skills\//i.test(file.replace(/\\/g, '/'));
 
   const out: MemoryEntry[] = [];
   // 2026-10-30 修复（P0-#1）：时间小节里的一行条目的 src.line 都是小节标题行号（会重复），
@@ -530,6 +553,7 @@ export function extractEntries(
      * id 仍然用**文件名派生的 chatSlug**：id 是幂等主键，不能因为补了归属就整体改号。
      */
     const lineChat = String(raw.chat ?? '').trim() || chat;
+    const original = scrubSensitive(raw.text);
     const entry: MemoryEntry = {
       id: `e_${dateCompact}_${chatSlug}_${idTail}`,
       text,
@@ -541,6 +565,13 @@ export function extractEntries(
         line: raw.line,
         speaker: raw.speaker,
         chat: lineChat,
+        evidenceKind: derivedDocument ? 'derived-summary' : raw.evidenceKind,
+        speakerStatus: derivedDocument ? 'reported' : raw.speakerStatus,
+        timeStatus: derivedDocument ? 'document-date' : raw.timeStatus,
+        originalText: original.text,
+        ...(original.hits ? { originalTextRedacted: true } : {}),
+        ...(derivedDocument || raw.author ? { author: raw.author || 'Coo' } : {}),
+        ...(raw.speakerOriginal !== undefined ? { speakerOriginal: raw.speakerOriginal } : {}),
         // 来源种类（qq / starpost）+ 说话人账号：星邮那边 sender 是 10xxx 的站内号，不是 QQ 号，
         // 单独留在 ref 里，避免跟 QQ 号混淆（红线：别人的话不能记成主人的）。
         ...(raw.source ? { source: raw.source } : {}),

@@ -1,27 +1,14 @@
-/**
- * shihaibackup.ts —— 识海 journal 的每日只读备份（**实现层**，CLI 与 world.ts 定时器共用这一份）
- *
- * 2026-10-30 主人拍板：备份**跟着 Coo 的生命周期走**，所以定时器挂在 world.ts 里，
- * 但逻辑只写一份 —— `tools/shihai-backup.mjs` 只是这层上面的薄 CLI（手工补跑/巡检用）。
- *
- * ⚠️ 为什么必须有备份（这是本文件存在的唯一理由）：
- *   识海 `Store.compact()` 在日志满 4000 行时**原地重写**，把全部 op 历史压成「每个活点一条 add」；
- *   墓碑的 `ts` 还会被改写成 `m.created`。而识海自己的数据目录里**一个备份都没有**。
- *   所以每丢一天没备份的日子，就永久失去那一天的「谁在什么时候写了/改了什么」。
- *
- * 三条设计红线（都是踩出来的）：
- *   ① **只读识海**：源目录一个字节都不写；`auth.json` 不复制（那是口令/门票，不该扩散）。
- *   ② **变小绝不覆盖**：同一天重跑时，如果新副本比已有的**小**（`compact()` 压行 / 被人 `clear()`），
- *      绝不覆盖旧文件，改写 `<档>.journal.<HHMMSS>.jsonl` —— 不能让「变小的一次」顶掉唯一一份大的。
- *   ③ **写完要能读回来**：`.tar.gz` 用自写 ustar + `zlib.gzipSync`（零依赖，不赌 PATH 里的 tar），
- *      压完 `gunzip` 回来验字节数，验过了才删明文目录。
- *
- * 零依赖（只用 node:fs / node:path / node:crypto / node:zlib）。
+/** Shihai backup: immutable verified generations plus recoverable daily views.
+ * The timer and CLI share this implementation. Journal bytes are never edited;
+ * shared coordination metadata may be created in the source root. Automatic
+ * retention deletion is disabled; historical payload versions remain intact.
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, renameSync, rmSync } from 'node:fs';
-import { join, basename } from 'node:path';
-import { createHash } from 'node:crypto';
+import { readFileSync, existsSync, readdirSync, statSync, lstatSync } from 'node:fs';
+import { join, basename, dirname, resolve, relative, isAbsolute } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { createVerifiedBackup, verifyBackup } from './backup.ts';
+import { readFileSet, withFileSetTransaction, commitFileSet } from './file-set.ts';
+import { sha256, transactEntries } from './txn.ts';
 
 /* ───────────────────────── 类型 ───────────────────────── */
 
@@ -38,7 +25,7 @@ export type JournalFile = {
   mtime: string;
 };
 
-/** create = 今天第一次；update = 当天已有且新副本更大；same = 完全一样；shrink-keep-old = 新副本更小（保护） */
+/** create = 今天第一次；update = 同日内容已改，另存新版本；same = 完全一样；shrink-keep-old = 新副本更小（保护） */
 export type BackupActionMode = 'create' | 'update' | 'same' | 'shrink-keep-old';
 
 export type BackupAction = JournalFile & {
@@ -56,6 +43,7 @@ export type RetentionItem = {
 };
 
 export type BackupPlan = {
+  sourceDirectory: string;
   day: string;
   dayDir: string;
   actions: BackupAction[];
@@ -63,7 +51,11 @@ export type BackupPlan = {
 };
 
 export type BackupState = {
-  /** 上次真跑成功那天的本地日期 YYYY-MM-DD（每日闸就看它） */
+  sourceKey?: string;
+  generation?: string;
+  manifestRevision?: string;
+  dayManifestRevision?: string;
+  /** 上次真跑成功那天的本地日期 YYYY-MM-DD（跳过前还须核验代际与日清单） */
   lastDay?: string;
   lastAt?: string;
   lines?: number;
@@ -88,10 +80,6 @@ const pad2 = (n: number): string => String(n).padStart(2, '0');
 /** 本地时区的 YYYY-MM-DD（**不能用 toISOString**：那是 UTC，东八区凌晨会错一天）。 */
 export function localDay(now: Date = new Date()): string {
   return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-}
-
-function localStamp(now: Date = new Date()): string {
-  return `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
 }
 
 /** 日期名距今天数（本地时区）。 */
@@ -157,34 +145,26 @@ export function verifyTarGz(buf: Buffer): number {
  * 列出识海所有档的 journal。
  * @param shihaiRoot 识海根（含 `profiles/<档>/journal.jsonl`）
  */
-export function collectJournals(shihaiRoot: string): JournalFile[] {
-  const out: JournalFile[] = [];
-  const dir = join(String(shihaiRoot ?? ''), 'profiles');
-  if (!dir || !existsSync(dir)) return out;
-  let names: string[] = [];
-  try {
-    names = readdirSync(dir).sort();
-  } catch {
-    return out;
+function plain(file: string): void {
+  for (let current = resolve(file);; current = dirname(current)) {
+    try { const st = lstatSync(current); if (st.isSymbolicLink() || (!st.isDirectory() && (!st.isFile() || st.nlink !== 1))) throw Error('UNSAFE_SHIHAI_BACKUP_PATH'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    if (dirname(current) === current) break;
   }
+}
+export function collectJournals(shihaiRoot: string): JournalFile[] {
+  if (!String(shihaiRoot ?? '').trim()) return [];
+  const dir = resolve(shihaiRoot, 'profiles'); plain(dir);
+  let names: string[];
+  try { names = readdirSync(dir).sort(); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+  const out: JournalFile[] = []; let total = 0;
   for (const name of names) {
-    const file = join(dir, name, 'journal.jsonl');
-    if (!existsSync(file)) continue;
-    try {
-      const st = statSync(file);
-      if (!st.isFile()) continue;
-      const buf = readFileSync(file);
-      out.push({
-        profile: name,
-        file,
-        bytes: buf.length,
-        lines: buf.toString('utf8').split('\n').filter((l) => l.trim()).length,
-        sha256: createHash('sha256').update(buf).digest('hex'),
-        mtime: new Date(st.mtimeMs).toISOString(),
-      });
-    } catch {
-      /* 单个档读不到不影响其它档 */
-    }
+    const profile = join(dir, name); plain(profile); if (!lstatSync(profile).isDirectory()) continue;
+    const file = join(profile, 'journal.jsonl'); plain(file);
+    let st; try { st = lstatSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+    if (!st.isFile() || st.size > 32 * 1024 * 1024 || out.length >= 100) throw Error('SHIHAI_BACKUP_CAPACITY');
+    const buf = readFileSync(file); total += buf.length; if (buf.length > 32 * 1024 * 1024 || total > 128 * 1024 * 1024) throw Error('SHIHAI_BACKUP_CAPACITY');
+    out.push({ profile: name, file, bytes: buf.length, lines: buf.toString('utf8').split('\n').filter(line => line.trim()).length, sha256: sha256(buf), mtime: new Date(st.mtimeMs).toISOString() });
   }
   return out;
 }
@@ -241,10 +221,8 @@ export function buildPlan(
   shihaiRoot: string,
   backupDir: string,
   now: Date = new Date(),
-  opts: { rawDays?: number; keepDays?: number } = {}
+  _opts: { rawDays?: number; keepDays?: number } = {}
 ): BackupPlan {
-  const rawDays = Math.max(1, Number(opts.rawDays ?? 14) || 14);
-  const keepDays = Math.max(rawDays, Number(opts.keepDays ?? 30) || 30);
   const journals = collectJournals(shihaiRoot);
   const day = localDay(now);
   const dayDir = join(backupDir, day);
@@ -253,13 +231,12 @@ export function buildPlan(
     const target = join(dayDir, `${j.profile}.journal.jsonl`);
     let mode: BackupActionMode = 'create';
     if (existsSync(target)) {
-      try {
+      {
+        plain(target);
         const old = statSync(target).size;
-        if (old === j.bytes) mode = 'same';
+        if (old === j.bytes && sha256(readFileSync(target)) === j.sha256) mode = 'same';
         else if (j.bytes < old) mode = 'shrink-keep-old'; // 红线②：绝不覆盖更大的旧副本
         else mode = 'update';
-      } catch {
-        mode = 'update';
       }
     }
     actions.push({ ...j, target, mode });
@@ -267,105 +244,83 @@ export function buildPlan(
   const { days, archives } = listBackups(backupDir, now);
   const retention: RetentionItem[] = [];
   for (const d of days) {
-    if (d.ago < rawDays) retention.push({ name: d.name, ago: d.ago, action: 'keep-raw' });
-    else if (d.ago < keepDays) retention.push({ name: d.name, ago: d.ago, action: 'compress' });
-    else retention.push({ name: d.name, ago: d.ago, action: 'delete' });
+    retention.push({ name: d.name, ago: d.ago, action: 'keep-raw' });
   }
   for (const a of archives) {
-    retention.push({ name: a.name, ago: a.ago, action: a.ago >= keepDays ? 'delete-archive' : 'keep-archive' });
+    retention.push({ name: a.name, ago: a.ago, action: 'keep-archive' });
   }
-  return { day, dayDir, actions, retention };
+  return { sourceDirectory: resolve(shihaiRoot), day, dayDir: resolve(dayDir), actions, retention };
 }
 
-/** 执行计划：写副本 + manifest + 保留策略。**会写盘**，调用方自己决定要不要 dry-run。 */
-export function applyPlan(
-  plan: BackupPlan,
-  backupDir: string,
-  now: Date = new Date(),
-  opts: { noPrune?: boolean } = {}
-): { written: BackupAction[]; pruned: Array<{ name: string; action: string; out?: string; bytes?: number }>; manifestPath: string } {
-  const written: BackupAction[] = [];
-  mkdirSync(plan.dayDir, { recursive: true });
-  for (const a of plan.actions) {
-    if (a.mode === 'same') continue;
-    let target = a.target;
-    if (a.mode === 'shrink-keep-old') {
-      // 另存一份带时分的：旧的大副本原样保留
-      target = a.target.replace(/\.jsonl$/, `.${localStamp(now)}.jsonl`);
-    }
-    const tmp = `${target}.tmp-${process.pid}`;
-    writeFileSync(tmp, readFileSync(a.file)); // 读源（只读）→ 临时文件 → 改名
-    renameSync(tmp, target);
-    written.push({ ...a, target });
-  }
+function checkedObject(raw: Buffer, label: string): Record<string, any> {
+  try {
+    const decoded = raw.toString('utf8'); if (!Buffer.from(decoded).equals(raw)) throw Error();
+    const value = JSON.parse(decoded); if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error();
+    if (value.schema !== undefined) { const { checksum, ...body } = value; if (value.schema !== 1 || checksum !== sha256(JSON.stringify(body))) throw Error(); }
+    return value;
+  } catch { throw Error(label + '_CORRUPT'); }
+}
+function checkedBytes(value: Record<string, unknown>): Buffer {
+  const { checksum: _old, ...body } = value;
+  return Buffer.from(JSON.stringify({ ...body, checksum: sha256(JSON.stringify(body)) }) + '\n');
+}
+const sourceIdentity = (rows: JournalFile[]) => JSON.stringify(rows.map(row => [row.profile, resolve(row.file).toLowerCase(), row.bytes, row.sha256]));
 
-  // manifest：一天一份，按档合并（同一天多次跑不堆垃圾）
-  const manifestPath = join(plan.dayDir, '_manifest.json');
-  let manifest: { day: string; updatedAt?: string; items: Array<Record<string, unknown>> } = { day: plan.day, items: [] };
-  if (existsSync(manifestPath)) {
-    try {
-      manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    } catch {
-      /* 坏了就重建 */
+/** Publish exact immutable source generation and its daily view; no retention deletion. */
+export function applyPlan(plan: BackupPlan, backupDir: string, now: Date = new Date(), _opts: { noPrune?: boolean } = {}): {
+  written: BackupAction[]; pruned: Array<{ name: string; action: string; out?: string; bytes?: number }>; manifestPath: string;
+} {
+  if (!isAbsolute(plan.sourceDirectory) || !/^\d{4}-\d{2}-\d{2}$/.test(plan.day) || !plan.actions.length) throw Error('INVALID_SHIHAI_BACKUP_PLAN');
+  const source = resolve(plan.sourceDirectory), destination = resolve(backupDir), dayDir = join(destination, plan.day);
+  const sourceKey = source.toLowerCase(), destinationKey = destination.toLowerCase(), sep = String.fromCharCode(92);
+  if (sourceKey === destinationKey || sourceKey.startsWith(destinationKey + sep) || destinationKey.startsWith(sourceKey + sep) || resolve(plan.dayDir).toLowerCase() !== dayDir.toLowerCase()) throw Error('INVALID_SHIHAI_BACKUP_PLAN');
+  plain(source); plain(destination);
+  return withFileSetTransaction(source, () => withFileSetTransaction(destination, () => {
+    const current = collectJournals(source);
+    if (sourceIdentity(current) !== sourceIdentity(plan.actions)) throw Error('SHIHAI_BACKUP_SOURCE_CHANGED');
+    const manifestPath = join(dayDir, '_manifest.json'), manifestRelative = plan.day + '/_manifest.json';
+    const [previous] = readFileSet({ directory: destination, paths: [manifestRelative] });
+    const manifest = previous.committedRevision === 'missing' ? { items: [] } : checkedObject(previous.rawBytes, 'SHIHAI_MANIFEST');
+    if (!Array.isArray(manifest.items)) throw Error('SHIHAI_MANIFEST_CORRUPT');
+    const items: Array<Record<string, any>> = manifest.items.map((item: Record<string, any>) => ({ ...item }));
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (typeof item.file !== 'string' || basename(item.file) !== item.file || /[\\/:]/.test(item.file) || !/^[a-f0-9]{64}$/.test(item.sha256) || seen.has(item.file.toLowerCase())) throw Error('SHIHAI_MANIFEST_CORRUPT');
+      seen.add(item.file.toLowerCase());
+      const [stored] = readFileSet({ directory: destination, paths: [plan.day + '/' + item.file] });
+      if (stored.committedRevision !== item.sha256 || stored.bytes !== item.bytes) throw Error('SHIHAI_MANIFEST_MEMBER_MISMATCH');
     }
-    if (!Array.isArray(manifest.items)) manifest.items = [];
-  }
-  const byProfile = new Map(manifest.items.map((x) => [String(x.profile ?? ''), x]));
-  for (const a of plan.actions) {
-    byProfile.set(a.profile, {
-      profile: a.profile,
-      file: basename(a.target),
-      bytes: a.bytes,
-      lines: a.lines,
-      sha256: a.sha256,
-      source: a.file,
-      sourceMtime: a.mtime,
-      copiedAt: now.toISOString(),
-    });
-  }
-  manifest = { day: plan.day, updatedAt: now.toISOString(), items: [...byProfile.values()] };
-  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-
-  // 保留策略
-  const pruned: Array<{ name: string; action: string; out?: string; bytes?: number }> = [];
-  for (const r of plan.retention) {
-    if (opts.noPrune && (r.action === 'delete' || r.action === 'delete-archive')) continue;
-    if (r.action === 'compress') {
-      const dir = join(backupDir, r.name);
-      if (!existsSync(dir)) continue;
-      try {
-        const files = readdirSync(dir).filter((f) => {
-          try { return statSync(join(dir, f)).isFile(); } catch { return false; }
-        });
-        if (!files.length) continue;
-        const pack: TarEntry[] = files.map((f) => {
-          const fp = join(dir, f);
-          return { name: `${r.name}/${f}`, data: readFileSync(fp), mtime: statSync(fp).mtime };
-        });
-        const gz = makeTarGz(pack, now);
-        const rawLen = verifyTarGz(gz); // 读回来验：验不过就不删明文
-        const out = join(backupDir, `${r.name}.tar.gz`);
-        writeFileSync(out, gz);
-        if (rawLen > 0 && existsSync(out) && statSync(out).size > 0) {
-          rmSync(dir, { recursive: true, force: true });
-          pruned.push({ name: r.name, action: 'compressed', out, bytes: statSync(out).size });
-        }
-      } catch {
-        /* 压缩失败就保留明文目录，下一天再试 */
+    const operationId = 'shihai-' + plan.day + '-' + sha256(sourceIdentity(current));
+    const paths = current.map(row => relative(source, row.file).split(sep).join('/'));
+    const generation = createVerifiedBackup({ directory: source, destination: join(destination, '.generations'), operationId, paths });
+    const verified = verifyBackup({ directory: generation.directory, expected: { sourceDirectory: source, operationId, paths } });
+    if (sourceIdentity(collectJournals(source)) !== sourceIdentity(current)) throw Error('SHIHAI_BACKUP_SOURCE_CHANGED');
+    const changes: Array<{ path: string; expectedRevision: string; bytes: Buffer }> = [], written: BackupAction[] = [];
+    for (let index = 0; index < current.length; index++) {
+      const row = current[index], original = row.profile + '.journal.jsonl';
+      const [base] = readFileSet({ directory: destination, paths: [plan.day + '/' + original] });
+      const name = base.committedRevision === 'missing' || base.committedRevision === row.sha256 ? original : row.profile + '.journal.' + row.sha256 + '.jsonl';
+      const [target] = name === original ? [base] : readFileSet({ directory: destination, paths: [plan.day + '/' + name] });
+      if (target.committedRevision !== 'missing' && target.committedRevision !== row.sha256) throw Error('SHIHAI_BACKUP_TARGET_CONFLICT');
+      const bytes = readFileSync(join(generation.directory, 'data', paths[index]));
+      if (sha256(bytes) !== row.sha256 || bytes.length !== row.bytes) throw Error('BACKUP_MEMBER_MISMATCH');
+      if (target.committedRevision === 'missing') {
+        changes.push({ path: plan.day + '/' + name, expectedRevision: 'missing', bytes });
+        written.push({ ...row, target: join(dayDir, name), mode: plan.actions[index].mode });
       }
-    } else if (r.action === 'delete' || r.action === 'delete-archive') {
-      const p = join(backupDir, r.name);
-      if (existsSync(p)) {
-        try {
-          rmSync(p, { recursive: true, force: true });
-          pruned.push({ name: r.name, action: 'deleted' });
-        } catch {
-          /* 删不掉就留着，不报错 */
-        }
-      }
+      const prior = items.find(item => item.file === name);
+      if (!prior) items.push({ profile: row.profile, file: name, bytes: row.bytes, lines: row.lines, sha256: row.sha256, source: row.file, sourceMtime: row.mtime, copiedAt: now.toISOString() });
     }
-  }
-  return { written, pruned, manifestPath };
+    const nextManifest = checkedBytes({ ...manifest, schema: 1, day: plan.day, updatedAt: now.toISOString(), items });
+    const [state] = readFileSet({ directory: destination, paths: ['_last.json'] });
+    if (state.committedRevision !== 'missing') checkedObject(state.rawBytes, 'SHIHAI_STATE');
+    const nextState = checkedBytes({ schema: 1, lastDay: plan.day, lastAt: now.toISOString(), lines: current.reduce((n, row) => n + row.lines, 0), bytes: current.reduce((n, row) => n + row.bytes, 0), profiles: current.length, generation: '.generations/' + operationId, sourceKey: verified.sourceKey, manifestRevision: verified.manifestRevision, dayManifestRevision: sha256(nextManifest) });
+    changes.push({ path: manifestRelative, expectedRevision: previous.committedRevision, bytes: nextManifest }, { path: '_last.json', expectedRevision: state.committedRevision, bytes: nextState });
+    const changed = changes.filter(change => sha256(change.bytes) !== change.expectedRevision);
+    if (changed.length) commitFileSet({ directory: destination, operationId: 'shihai-publish-' + sha256(JSON.stringify(changed.map(c => [c.path, c.expectedRevision, sha256(c.bytes)]))), changes: changed });
+    readBackupState(destination);
+    return { written, pruned: [], manifestPath };
+  }));
 }
 
 /* ───────────────────────── 每日闸（world.ts 定时器用这个） ───────────────────────── */
@@ -375,22 +330,31 @@ export function backupStateFile(backupDir: string): string {
 }
 
 export function readBackupState(backupDir: string): BackupState {
-  try {
-    const raw = readFileSync(backupStateFile(backupDir), 'utf8');
-    const st = JSON.parse(raw) as BackupState;
-    return st && typeof st === 'object' ? st : {};
-  } catch {
-    return {};
-  }
+  return withFileSetTransaction(resolve(backupDir), () => {
+    const [snapshot] = readFileSet({ directory: backupDir, paths: ['_last.json'] });
+    if (snapshot.committedRevision === 'missing') return {};
+    const state = checkedObject(snapshot.rawBytes, 'SHIHAI_STATE');
+    if (state.generation !== undefined) {
+      if (typeof state.generation !== 'string' || !/^\.generations\/shihai-\d{4}-\d{2}-\d{2}-[a-f0-9]{64}$/.test(state.generation) || !/^\d{4}-\d{2}-\d{2}$/.test(state.lastDay)) throw Error('SHIHAI_STATE_CORRUPT');
+      const receipt = verifyBackup({ directory: join(backupDir, state.generation) });
+      if (receipt.manifestRevision !== state.manifestRevision || receipt.sourceKey !== state.sourceKey) throw Error('SHIHAI_BACKUP_RECEIPT_MISMATCH');
+      const [manifest] = readFileSet({ directory: backupDir, paths: [state.lastDay + '/_manifest.json'] });
+      if (manifest.committedRevision !== state.dayManifestRevision) throw Error('SHIHAI_MANIFEST_CHANGED');
+      const value = checkedObject(manifest.rawBytes, 'SHIHAI_MANIFEST');
+      if (!Array.isArray(value.items)) throw Error('SHIHAI_MANIFEST_CORRUPT');
+      for (const item of value.items) {
+        if (typeof item.file !== 'string' || basename(item.file) !== item.file || /[\\/:]/.test(item.file)) throw Error('SHIHAI_MANIFEST_CORRUPT');
+        const [member] = readFileSet({ directory: backupDir, paths: [state.lastDay + '/' + item.file] });
+        if (member.committedRevision !== item.sha256 || member.bytes !== item.bytes) throw Error('SHIHAI_MANIFEST_MEMBER_MISMATCH');
+      }
+    }
+    return state;
+  });
 }
 
-export function writeBackupState(backupDir: string, st: BackupState): void {
-  try {
-    mkdirSync(backupDir, { recursive: true });
-    writeFileSync(backupStateFile(backupDir), JSON.stringify(st, null, 2), 'utf8');
-  } catch {
-    /* 状态写不下不影响备份本身，下次按「今天没备份过」处理（备份是幂等的） */
-  }
+/** Compatibility metadata writer; legacy state alone never authorizes a skip. */
+export function writeBackupState(backupDir: string, state: BackupState): void {
+  transactEntries(backupStateFile(backupDir), () => ({ raw: checkedBytes({ ...state, schema: 1 }) }));
 }
 
 /**
@@ -423,52 +387,18 @@ export function runShihaiBackup(opts: {
   const backupDir = String(opts.backupDir ?? '').trim();
   if (!shihaiRoot || !backupDir) return { ran: false, reason: 'no-path', profiles: [] };
 
-  const state = readBackupState(backupDir);
-  if (!opts.force) {
-    const { due, reason } = shihaiBackupDue(state, now);
-    if (!due) return { ran: false, reason, profiles: [] };
-  }
-
-  let plan: BackupPlan;
   try {
-    plan = buildPlan(shihaiRoot, backupDir, now, { rawDays: opts.rawDays, keepDays: opts.keepDays });
-  } catch (err) {
-    return { ran: false, reason: `plan-failed: ${(err as Error)?.message ?? err}`, profiles: [] };
-  }
-  if (!plan.actions.length) return { ran: false, reason: 'no-journal', profiles: [] };
-
-  let applied: ReturnType<typeof applyPlan>;
-  try {
-    applied = applyPlan(plan, backupDir, now, { noPrune: opts.noPrune });
-  } catch (err) {
-    return { ran: false, reason: `apply-failed: ${(err as Error)?.message ?? err}`, profiles: [] };
-  }
-
-  const profiles = plan.actions.map((a) => ({
-    profile: a.profile,
-    lines: a.lines,
-    bytes: a.bytes,
-    sha256: a.sha256,
-    mode: a.mode,
-  }));
-  const totalLines = profiles.reduce((s, p) => s + p.lines, 0);
-  const totalBytes = profiles.reduce((s, p) => s + p.bytes, 0);
-
-  writeBackupState(backupDir, {
-    lastDay: plan.day,
-    lastAt: now.toISOString(),
-    lines: totalLines,
-    bytes: totalBytes,
-    profiles: profiles.length,
-  });
-
-  return {
-    ran: true,
-    reason: 'ok',
-    day: plan.day,
-    profiles,
-    written: applied.written.length,
-    pruned: applied.pruned.length,
-    manifestPath: applied.manifestPath,
-  };
+    return withFileSetTransaction(resolve(shihaiRoot), () => withFileSetTransaction(resolve(backupDir), () => {
+      const state = readBackupState(backupDir);
+      if (state.generation && state.sourceKey !== sha256(resolve(shihaiRoot).toLowerCase())) throw Error('SHIHAI_BACKUP_SOURCE_CONFLICT');
+      if (!opts.force && state.generation) {
+        const { due, reason } = shihaiBackupDue(state, now);
+        if (!due) return { ran: false, reason, profiles: [] };
+      }
+      const plan = buildPlan(shihaiRoot, backupDir, now, { rawDays: opts.rawDays, keepDays: opts.keepDays });
+      if (!plan.actions.length) return { ran: false, reason: 'no-journal', profiles: [] };
+      const applied = applyPlan(plan, backupDir, now, { noPrune: opts.noPrune });
+      return { ran: true, reason: 'ok', day: plan.day, profiles: plan.actions.map(({ profile, lines, bytes, sha256, mode }) => ({ profile, lines, bytes, sha256, mode })), written: applied.written.length, pruned: applied.pruned.length, manifestPath: applied.manifestPath };
+    }));
+  } catch (error) { return { ran: false, reason: 'backup-failed: ' + (error as Error).message, profiles: [] }; }
 }

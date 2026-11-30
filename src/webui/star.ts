@@ -20,6 +20,9 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { buildNeuronField, hash32, makeNucleus, type NeuronSpec } from './neuron.ts';
+import { createGraphRefresh, readGraphResponse, readStarResponse, isStarAccessError } from './star-data-refresh.ts';
+import { mountStarWorkspace } from './star-workspace.ts';
+import { clearStarSceneGroup } from './star-scene-lifecycle.ts';
 
 // ───────────── 常量 ─────────────
 const MOOD_COLORS: Record<string, string> = {
@@ -30,17 +33,22 @@ const MOOD_COLORS: Record<string, string> = {
 };
 const MOOD_UNKNOWN = '#5d7089';
 
-const REGION_ORDER = ['fact', 'episode', 'relation', 'flash', 'preference', 'habit', 'self', 'other', 'unknown'];
+const REGION_ORDER = ['fact', 'episode', 'relation', 'flash', 'preference', 'habit', 'self', 'original', 'other', 'unknown'];
 const REGION_COLORS: Record<string, string> = {
+  历史记忆: '#4f83c4', 原文账本: '#3fa8a8', 提炼与笔记: '#c96a94',
   fact: '#4f83c4', episode: '#8b6fc9', relation: '#3fa8a8', flash: '#c9873f',
   preference: '#c96a94', habit: '#7fa86a', self: '#b85f63', other: '#6b7787', unknown: '#4b5563',
+  original: '#54bed0',
 };
 const REGION_NAMES: Record<string, string> = {
+  历史记忆: '历史记忆', 原文账本: '原文账本', 提炼与笔记: '提炼与笔记',
   fact: '事实', episode: '经历', relation: '关系', flash: '闪现',
-  preference: '偏好', habit: '习惯', self: '自我', other: '别人的事', unknown: '来源不明',
+  preference: '偏好', habit: '习惯', self: '自我', other: '别人的事', unknown: '其他',
+  original: '原话',
 };
 const regionName = (r: string): string => REGION_NAMES[r] ?? r;
 const regionColor = (r: string): string => REGION_COLORS[r] ?? '#5d7089';
+const KIND_NAMES: Record<string,string> = {qinli:'亲历',laili:'来历',renshi:'认识',zhishi:'知识',renwu:'人物',zhuan:'转述',zhuanji:'转述'};
 
 const BASIS_COLORS: Record<string, string> = {
   theme: '#8fb6ff', similar: '#9fe7d8', person: '#f0c972', cause: '#f4978e',
@@ -48,9 +56,11 @@ const BASIS_COLORS: Record<string, string> = {
 };
 
 const REGION_DIRS: Record<string, [number, number, number]> = {
+  历史记忆: [1, 0.16, 0.1], 原文账本: [-0.3, 0.28, 0.92], 提炼与笔记: [0.2, -0.95, 0.15],
   fact: [1, 0.16, 0.1], episode: [-1, 0.22, 0.35], relation: [0.1, 0.9, -0.42],
   flash: [-0.3, -0.28, 0.95], preference: [0.85, -0.35, -0.6], habit: [-0.9, -0.5, -0.35],
   self: [0.2, -0.95, 0.15],
+  original: [0.3, 0.3, -0.94],
 };
 
 const COLOR = { bg: 0x04060d, fog: 0x070c18, ambient: 0x1a2740, hot: 0xe8f7ff, warm: 0xffd9a8 };
@@ -99,22 +109,27 @@ interface GraphPoint {
   gist?: string; mood?: string; emotion?: number; depth?: number; fade?: number;
   ts?: string; aliases?: string[]; pointers?: string[]; feeling?: string; thought?: string;
   linkCount?: number;
+  legacyArchive?: boolean; visualOnly?: boolean; provenanceStatus?: string; provenanceNote?: string;
+  displayRedacted?: boolean; degradedFields?: number; redactedFields?: string[];
 }
 interface GraphLink { fromHandle: string; toHandle: string; basis: string; weight: number }
 interface ClusterStat {
-  region: string; count: number; important: number; hits: number; weightAvg: number;
-  first: string; last: string; speakers: Array<{ name: string; n: number }>;
+  region: string; count: number; important?: number; hits?: number; weightAvg?: number;
+  first: string; last: string; speakers?: Array<{ name: string; n: number }>;
 }
-interface MemPoint { id: string; t: string; region: string; level: string; text: string; weight: number; hits: number; important: boolean }
+interface MemPoint { id: string; t: string; region: string; level?: string; text: string; weight?: number; hits?: number; important?: boolean; mood?: string; feeling?: string; thought?: string }
 interface GraphData {
+  scope?: string; realmRef?: string; snapshotAt?: string; samplingLimit?: number;
   points: GraphPoint[];
   links: GraphLink[];
   linkStats?: { unique: number; raw: number; dropped: number };
   clusterLinks: Array<{ a: string; b: string; count: number }>;
   coreLinks: Array<{ region: string; count: number }>;
   clusterStats: ClusterStat[];
-  stats: { points: number; degraded: number; mooded: number; linked: number; moods: Record<string, number>; laili: Record<string, number>; kinds: Record<string, number> };
+  stats: { points: number; degraded: number; archivePoints?: number; verifiedPoints?: number; mooded: number; linked: number; moods: Record<string, number>; laili: Record<string, number>; kinds: Record<string, number> };
   memory: { total: number; regions: Record<string, number>; points: MemPoint[] };
+  nativeMode?: boolean;
+  memoryEdges?: { same: Array<{a:string;b:string}>; cross:Array<{a:string;b:string}>; sameTotal:number; crossTotal:number };
 }
 interface MetaData {
   files: Record<string, { lines: number; mtime: string }>;
@@ -122,8 +137,8 @@ interface MetaData {
   builtAt: string;
 }
 interface MemRow {
-  id: string; t: string; region: string; level: string; text: string;
-  weight: number; hits: number;
+  id: string; t: string; region: string; level?: string; text: string;
+  weight?: number; hits?: number; mood?: string; feeling?: string; thought?: string; kind?: string;
   /** 老条目无法证实是不是「我」说的（2026-10-31 按账号分人时打标） */
   selfUnverified?: boolean;
   src?: {
@@ -135,15 +150,17 @@ interface MemRow {
 interface ClusterDetail {
   region: string; count: number;
   timeSpan: { first: string; last: string; spanMs: number };
-  levels: Record<string, number>;
-  weight: { avg: number; nonDefault: number; hist: Record<string, number> };
-  hits: { sum: number; nonzero: number };
-  speakers: Array<{ name: string; n: number }>;
+  levels?: Record<string, number>;
+  weight?: { avg: number; nonDefault?: number; hist?: Record<string, number> };
+  hits?: { sum: number; nonzero?: number };
+  speakers?: Array<{ name: string; n: number }>;
   items: MemRow[];
 }
 interface EntryDetail {
-  id: string; t: string; tMs: number; region: string; level: string; text: string;
-  textLen?: number; truncated?: boolean; weight: number; hits: number;
+  id: string; t: string; tMs: number; region: string; level?: string; text: string;
+  textLen?: number; truncated?: boolean; weight?: number; hits?: number;
+  mood?: string; emotion?: number; depth?: number; feeling?: string; thought?: string; kind?: string;
+  legacyArchive?: boolean; visualOnly?: boolean; provenanceStatus?: string; provenanceNote?: string; displayRedacted?: boolean;
   src?: { file?: string; line?: number; speaker?: string; chat?: string } | null;
   srcLine?: { raw: string; ts?: string; body?: string } | null;
   tags?: string[]; links?: Array<{ to?: string; basis?: string; weight?: number }>;
@@ -320,99 +337,62 @@ void main() {
 }`;
 // ───────────── 主入口 ─────────────
 export async function mountStar(root: HTMLElement): Promise<void> {
-  root.style.cssText = 'position:fixed;inset:0;display:flex;background:#04060d;color:#dbe7f5;font:13px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden;';
-
-  const view = document.createElement('div');
-  view.style.cssText = 'position:relative;flex:1 1 auto;min-width:0;overflow:hidden;';
-  const side = document.createElement('div');
-  side.style.cssText = 'flex:0 0 420px;width:420px;min-width:360px;max-width:520px;overflow-y:auto;overflow-x:hidden;background:linear-gradient(180deg,#080d16,#060a12);border-left:1px solid #142033;';
-  root.append(view, side);
-
-  // 运行状态（可收起）：功能运作 / 数据流动 / 实时状态 / 自检 / 节拍器。
-  // 默认收起，点开才 mountRuntimePanel（它自己 10 秒轮询 /api/runtime 与 /api/delta）。
-  const runtimeWrap = document.createElement('div');
-  runtimeWrap.style.cssText = 'margin:12px 10px 18px;border-top:1px solid #16243a;padding-top:10px;';
-  const runtimeHead = document.createElement('button');
-  runtimeHead.type = 'button';
-  runtimeHead.textContent = '▸ 运行状态（实时 / 自检 / 节拍器）';
-  runtimeHead.style.cssText = 'width:100%;text-align:left;background:#0c1626;border:1px solid #1d3350;color:#9fc4ee;border-radius:8px;padding:8px 10px;font:12px/1.4 ui-sans-serif,system-ui;cursor:pointer;';
-  const runtimeHost = document.createElement('div');
-  runtimeHost.style.cssText = 'display:none;margin-top:8px;';
-  runtimeWrap.append(runtimeHead, runtimeHost);
-  side.append(runtimeWrap);
-  let runtimeMounted = false;
-  runtimeHead.addEventListener('click', () => {
-    const open = runtimeHost.style.display === 'none';
-    runtimeHost.style.display = open ? 'block' : 'none';
-    runtimeHead.textContent = (open ? '▾' : '▸') + ' 运行状态（实时 / 自检 / 节拍器）';
-    if (open && !runtimeMounted) {
-      runtimeMounted = true;
-      void import('./runtime-panel.ts')
-        .then((mod) => {
-          mod.mountRuntimePanel(runtimeHost, {
-            fetchJson: async (path: string) => {
-              const res = await fetch(path, { cache: 'no-store' });
-              if (!res.ok) throw new Error(String(res.status));
-              return (await res.json()) as unknown;
-            },
-          });
-        })
-        .catch((err) => {
-          runtimeHost.textContent = '运行面板加载失败：' + String(err);
-        });
-    }
+  const lifetime = new AbortController();
+  const listen = { signal: lifetime.signal };
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let disposed = false;
+  let sceneAvailable = false;
+  let sceneGeneration = 0;
+  const workspace = mountStarWorkspace(root, {
+    read: async (path) => readStarResponse(await fetch(path, { cache: 'no-store', signal: lifetime.signal })),
+    onSelect(id, region) { locateMemory(id, region); },
+    onFilter() { void graphRefresh.refresh(true); },
+    onRevoke() {
+      graphRefresh.invalidate();
+      graph = null; sceneAvailable = false; sceneGeneration++;
+      clearClusterNeurons(); clearGroup(coreGroup); clearGroup(memoryGroup); clearGroup(bridgeGroup);
+      orbPos.clear(); memStarPos.clear(); memRegionOf.clear(); clusterCache.clear();
+      orbs.length = 0; clusterPoints.clear(); clusterInst.clear(); clusterAnchors.clear();
+      for (const label of coreLabelEls) label.el.remove();
+      coreLabelEls.length = 0;
+      for (const label of clusterLabelEls.values()) label.remove();
+      clusterLabelEls.clear();
+      view3d.level = 'panorama'; view3d.id = ''; view3d.region = '';
+      flare.visible = false; hovered = '';
+    },
   });
-
+  const { view, side } = workspace;
+  const el = workspace.el;
   const errBox = document.createElement('div');
-  errBox.style.cssText = 'position:absolute;left:12px;top:12px;right:12px;z-index:99;display:none;padding:10px 12px;border:1px solid #7f1d1d;background:#1a0a0aee;color:#fca5a5;border-radius:8px;white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;';
+  errBox.setAttribute('role', 'alert');
+  errBox.style.cssText = 'position:absolute;left:14px;top:68px;right:14px;z-index:8;display:none;padding:10px 12px;border:1px solid #865752;background:#25161bed;color:#f2beb7;border-radius:8px;white-space:pre-wrap;font:11px/1.7 system-ui,sans-serif;';
   view.append(errBox);
-  const fail = (msg: string): void => {
-    errBox.style.display = 'block';
-    errBox.textContent = String(msg);
-  };
-  window.addEventListener('error', (e) => fail('运行时错误：' + (e.message || e.error)));
-
-  side.innerHTML = `
-    <div style="position:sticky;top:0;z-index:6;background:#080d16f2;border-bottom:1px solid #142033;padding:10px 14px;">
-      <div style="display:flex;align-items:baseline;gap:8px;">
-        <div style="font-size:15px;font-weight:600;letter-spacing:.5px;">鱼脑 · 星图</div>
-        <div id="ft-fresh" style="font-size:11px;color:#6f8ba8;">数据 …</div>
-        <div style="flex:1"></div>
-        <button id="ft-reload" style="cursor:pointer;background:#12203a;border:1px solid #1e3a5f;color:#bcd6f2;border-radius:6px;padding:3px 9px;font:12px/1;">刷新</button>
-      </div>
-      <div id="ft-crumb" style="margin-top:6px;font-size:11.5px;color:#7d9ab8;">全景</div>
-    </div>
-    <div style="padding:12px 14px 26px;">
-      <div id="ft-stat" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"></div>
-      <div id="ft-caliber" style="margin-top:8px;font-size:11px;color:#6b87a4;line-height:1.55;"></div>
-      <div id="ft-bars" style="margin-top:6px;"></div>
-      <div id="ft-legend" style="margin-top:12px;"></div>
-      <div id="ft-btns" style="margin-top:11px;display:flex;gap:7px;flex-wrap:wrap;"></div>
-      <div id="ft-panel" style="margin-top:12px;"></div>
-      <div style="margin-top:14px;border-top:1px solid #142033;padding-top:10px;">
-        <div style="display:flex;align-items:center;gap:8px;">
-          <div style="font-size:12.5px;color:#9fc0e0;font-weight:600;">记忆数据</div>
-          <div id="ft-mem-count" style="font-size:11px;color:#6f8ba8;"></div>
-        </div>
-        <div style="margin-top:8px;display:flex;gap:6px;">
-          <input id="ft-q" placeholder="搜正文…" style="flex:1;min-width:0;background:#0c1522;border:1px solid #1b2c44;color:#cfe0f2;border-radius:6px;padding:5px 8px;font:12px/1.4 inherit;outline:none;">
-        </div>
-        <div id="ft-chips" style="margin-top:8px;display:flex;gap:5px;flex-wrap:wrap;"></div>
-        <div id="ft-list" style="margin-top:9px;"></div>
-        <div id="ft-more" style="margin-top:9px;"></div>
-      </div>
-      <div id="ft-selfcheck" style="margin-top:14px;border-top:1px solid #142033;padding-top:9px;font-size:11px;color:#6b87a4;"></div>
-    </div>`;
-
-  const el = (id: string): HTMLElement => side.querySelector('#' + id) as HTMLElement;
+  const fail = (msg: string): void => { errBox.style.display = 'block'; errBox.textContent = String(msg); };
+  window.addEventListener('error', (event) => fail('运行时错误：' + (event.message || event.error)), listen);
+  const runtimeWrap = document.createElement('details');
+  const runtimeHead = document.createElement('summary');
+  runtimeHead.textContent = '本机运行状态';
+  const runtimeHost = document.createElement('div');
+  runtimeWrap.append(runtimeHead, runtimeHost);
+  workspace.runtimeHost.append(runtimeWrap);
+  let runtimeMounted = false;
+  let disposeRuntime: (() => void) | undefined;
+  runtimeWrap.addEventListener('toggle', () => {
+    if (!runtimeWrap.open || runtimeMounted) return;
+    runtimeMounted = true;
+    void import('./runtime-panel.ts').then((mod) => {
+      if (disposed) return;
+      const cleanup = mod.mountRuntimePanel(runtimeHost, { fetchJson: async (path: string) => readStarResponse(await fetch(path, { cache: 'no-store', signal: lifetime.signal })) });
+      disposeRuntime = () => cleanup.destroy();
+    }).catch(() => { runtimeHost.textContent = '运行状态暂时不可读取。'; });
+  }, listen);
 
   // ── 状态 ──
   let graph: GraphData | null = null;
   let meta: MetaData | null = null;
   let hovered = '';
   const view3d = { level: 'panorama' as 'panorama' | 'cluster' | 'point', region: '', id: '' };
-  const memState = { region: '', q: '', offset: 0, limit: 120, total: 0, all: 0, items: [] as MemRow[], loading: false };
-  let rotateOn = true;
+  let rotateOn = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let labelMode: 'near' | 'all' | 'off' = 'near';
 
   // ── three ──
@@ -429,6 +409,8 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   renderer.toneMappingExposure = 0.9;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.domElement.style.display = 'block';
+  renderer.domElement.tabIndex = 0;
+  renderer.domElement.setAttribute('aria-label', '三维星图。拖动旋转，滚轮缩放；也可在索引中用键盘选择记忆。');
   view.append(renderer.domElement);
 
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -499,14 +481,8 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   const coreLabelEls: Array<{ el: HTMLDivElement; pos: THREE.Vector3; handle: string }> = [];
   const clusterCache = new Map<string, ClusterDetail>();
 
-  function clearGroup(g: THREE.Group): void {
-    g.traverse((o) => {
-      const m = o as unknown as { geometry?: THREE.BufferGeometry; material?: THREE.Material | THREE.Material[] };
-      if (m.geometry) m.geometry.dispose();
-      if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
-      else if (m.material) m.material.dispose();
-    });
-    g.clear();
+  function clearGroup(g: THREE.Group, retained: readonly THREE.Object3D[] = []): void {
+    clearStarSceneGroup(g, retained);
   }
 
   const dirOf = (region: string): THREE.Vector3 => {
@@ -714,9 +690,8 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   let deltaPrimed = false;
   async function pollDelta(): Promise<void> {
     try {
-      const res = await fetch(`/api/delta?since=${lastDeltaT}&limit=200`, { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as { maxT?: number; entries?: Array<{ region?: string }> };
+      const res = await fetch(`/api/delta?since=${lastDeltaT}&limit=200`, { cache: 'no-store', signal: lifetime.signal });
+      const data = (await readStarResponse(res)) as { maxT?: number; entries?: Array<{ region?: string }> };
       const rows = data.entries ?? [];
       if (!deltaPrimed) {
         lastDeltaT = data.maxT ?? 0;
@@ -731,99 +706,14 @@ export async function mountStar(root: HTMLElement): Promise<void> {
       }
       for (const [region, count] of byRegion) flashRegion(region, count);
       lastDeltaT = data.maxT ?? lastDeltaT;
-    } catch {
-      // 预览服务重启期间会失败，忽略即可
+    } catch (error) {
+      if (isStarAccessError(error)) workspace.unavailable(error);
     }
   }
-  window.setInterval(() => {
-    void pollDelta();
+  const deltaTimer = window.setInterval(() => {
+    if (!disposed && !document.hidden && sceneAvailable) void pollDelta();
   }, 12000);
   void pollDelta();
-
-  // ── 飘散的小光点：从球上冒出来再散掉（纯装饰，与真实变化无关）──────
-  const SPARK_MAX = 320;
-  const sparkPos = new Float32Array(SPARK_MAX * 3);
-  const sparkCol = new Float32Array(SPARK_MAX * 3);
-  const sparkBase = new Float32Array(SPARK_MAX * 3);
-  const sparkVel = new Float32Array(SPARK_MAX * 3);
-  const sparkLife = new Float32Array(SPARK_MAX);
-  const sparkFull = new Float32Array(SPARK_MAX);
-  let sparkCursor = 0;
-  const sparkGeo = new THREE.BufferGeometry();
-  sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
-  sparkGeo.setAttribute('color', new THREE.BufferAttribute(sparkCol, 3));
-  const sparkMat = new THREE.PointsMaterial({
-    size: 1.15,
-    map: glowTex,
-    vertexColors: true,
-    transparent: true,
-    opacity: 0.8,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-  });
-  const sparks = new THREE.Points(sparkGeo, sparkMat);
-  sparks.frustumCulled = false;
-  coreGroup.add(sparks);
-
-  function emitSparks(origin: THREE.Vector3, color: THREE.Color, count: number): void {
-    for (let k = 0; k < count; k += 1) {
-      const idx = sparkCursor % SPARK_MAX;
-      sparkCursor += 1;
-      const life = 2.0 + Math.random() * 1.8;
-      sparkLife[idx] = life;
-      sparkFull[idx] = life;
-      sparkPos[idx * 3] = origin.x + (Math.random() - 0.5) * 0.5;
-      sparkPos[idx * 3 + 1] = origin.y + (Math.random() - 0.5) * 0.5;
-      sparkPos[idx * 3 + 2] = origin.z + (Math.random() - 0.5) * 0.5;
-      const dir = new THREE.Vector3(
-        Math.random() - 0.5,
-        Math.random() - 0.25,
-        Math.random() - 0.5,
-      ).normalize().multiplyScalar(0.8 + Math.random() * 1.9);
-      sparkVel[idx * 3] = dir.x;
-      sparkVel[idx * 3 + 1] = dir.y + 0.25;
-      sparkVel[idx * 3 + 2] = dir.z;
-      sparkBase[idx * 3] = color.r;
-      sparkBase[idx * 3 + 1] = color.g;
-      sparkBase[idx * 3 + 2] = color.b;
-    }
-  }
-
-  function updateSparks(dt: number): void {
-    let alive = false;
-    for (let i = 0; i < SPARK_MAX; i += 1) {
-      if (sparkLife[i] <= 0) {
-        sparkCol[i * 3] = 0;
-        sparkCol[i * 3 + 1] = 0;
-        sparkCol[i * 3 + 2] = 0;
-        continue;
-      }
-      alive = true;
-      sparkLife[i] -= dt;
-      const k = Math.max(0, sparkLife[i] / Math.max(0.001, sparkFull[i]));
-      sparkPos[i * 3] += sparkVel[i * 3] * dt;
-      sparkPos[i * 3 + 1] += sparkVel[i * 3 + 1] * dt;
-      sparkPos[i * 3 + 2] += sparkVel[i * 3 + 2] * dt;
-      for (let a = 0; a < 3; a += 1) {
-        sparkVel[i * 3 + a] *= 1 - 0.55 * dt;
-        sparkCol[i * 3 + a] = sparkBase[i * 3 + a] * k * k;
-      }
-    }
-    if (alive) {
-      (sparkGeo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
-      (sparkGeo.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
-    }
-  }
-
-  window.setInterval(() => {
-    if (!orbs.length) return;
-    for (let k = 0; k < 2; k += 1) {
-      const orb = orbs[Math.floor(Math.random() * orbs.length)];
-      const point = orb.userData.point as GraphPoint | undefined;
-      const color = new THREE.Color(MOOD_COLORS[String(point?.mood ?? '')] ?? MOOD_UNKNOWN);
-      emitSparks(orb.position, color, 3);
-    }
-  }, 900);
 
   // ── 星团聚焦：把这一簇的条目也长成"和中间一样"的神经元 ─────────
   let clusterNeuron: ReturnType<typeof buildNeuronField> | null = null;
@@ -862,35 +752,45 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   }
 
   // ── 图要跟着 Coo 真实变化：定期比对签名，变了就重建（保持视角） ──
-  let lastGraphSig = '';
-
-  window.setInterval(async () => {
-    try {
-      const res = await fetch('/api/graph', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as GraphData;
-      const sig = `${(data.points ?? []).length}|${Number(data.memory?.total ?? 0)}|${(data.links ?? []).length}`;
-      if (!lastGraphSig) {
-        lastGraphSig = sig;
-        return;
-      }
-      if (sig === lastGraphSig) return;
-      lastGraphSig = sig;
+  const graphRefresh = createGraphRefresh<GraphData>({
+    read: async () => { const query = workspace.query(); if (query.has('q')) { query.set('query', query.get('q')!); query.delete('q'); } return readGraphResponse(await fetch('/api/graph?' + query.toString(), { cache: 'no-store', signal: lifetime.signal })); },
+    async apply(data) {
+      const hadGraph = !!graph;
       const keepPos = camera.position.clone();
       const keepTarget = controls.target.clone();
       const keepLevel = view3d.level;
       const keepRegion = view3d.region;
+      if (!workspace.setGraph(data)) return; sceneGeneration++;
+      clearClusterNeurons();
       buildScene(data);
-      camera.position.copy(keepPos);
-      controls.target.copy(keepTarget);
-      if (keepLevel === 'cluster' && keepRegion) buildClusterNeurons(keepRegion);
-    } catch {
-      // 预览服务重启期间失败，忽略
-    }
-  }, 30000);
+      graph = data; sceneAvailable = true;
+      clusterCache.clear();
+      if (hadGraph) { camera.position.copy(keepPos); controls.target.copy(keepTarget); }
+      if (keepLevel === 'cluster' && keepRegion && clusterAnchors.has(keepRegion)) {
+        buildClusterNeurons(keepRegion);
+        ensureInstanced(keepRegion);
+        const focused=clusterInst.get(keepRegion);
+        if(focused){focused.mesh.visible=true;((focused.mesh.material as THREE.ShaderMaterial).uniforms.uAlpha as {value:number}).value=1;focused.mesh.userData.pickable=true;}
+        for(const [region,item]of clusterPoints){(item.points.material as THREE.PointsMaterial).opacity=region===keepRegion?0:0.1;item.points.userData.pickable=region!==keepRegion;}
+        void loadCluster(keepRegion);
+      }
+      renderStats(); renderBars(); renderLegend(); renderButtons(); renderPanel(); renderSelfCheck();
+      if(keepLevel==='point'&&!keepRegion){const point=data.points.find(point=>point.handle===view3d.id);if(point)showOrbDetail(point);}
+      else if(keepLevel==='point'&&keepRegion)void showMemoryDetail(view3d.id,keepRegion);
+      await workspace.load(true);
+      if (graph === data) workspace.healthy(data.snapshotAt);
+    },
+    onHealthy() { if (!disposed && graph) { errBox.style.display = 'none'; sceneAvailable = workspace.isAvailable(); workspace.healthy(graph.snapshotAt); } },
+    onError(error) {
+      sceneAvailable = false; workspace.unavailable(error);
+      if (!graph && !isStarAccessError(error)) fail('加载失败：' + error.message);
+    },
+  });
+  const graphTimer = window.setInterval(() => { if (!document.hidden && !disposed) void graphRefresh.refresh(); }, 30000);
 
   function buildScene(data: GraphData): void {
-    clearGroup(coreGroup);
+    // The aggregate nucleus is persistent scene decoration, not a memory node.
+    clearGroup(coreGroup, [nucleus.mesh]);
     clearGroup(memoryGroup);
     clearGroup(bridgeGroup);
     bridgeSets.length = 0;
@@ -1330,9 +1230,12 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   const easeInOut = (x: number): number => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
   const fly = { active: false, t: 0, dur: 1, fromP: new THREE.Vector3(), toP: new THREE.Vector3(), fromT: new THREE.Vector3(), toT: new THREE.Vector3() };
   function flyTo(toPos: THREE.Vector3, toTarget: THREE.Vector3, dur: number): void {
+    if (reducedMotion.matches || root.dataset.keyboard === 'true') {
+      fly.active = false; camera.position.copy(toPos); controls.target.copy(toTarget); return;
+    }
     fly.active = true;
     fly.t = 0;
-    fly.dur = Math.max(0.25, dur);
+    fly.dur = Math.min(0.25, Math.max(0.15, dur));
     fly.fromP.copy(camera.position);
     fly.toP.copy(toPos);
     fly.fromT.copy(controls.target);
@@ -1340,6 +1243,7 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   }
 
   function focusCluster(region: string): void {
+    if (!sceneAvailable) return;
     view3d.level = 'cluster';
     view3d.region = region;
     view3d.id = '';
@@ -1365,15 +1269,15 @@ export async function mountStar(root: HTMLElement): Promise<void> {
       controls.minDistance = 8;
       controls.maxDistance = 220;
     }
-    memState.region = region;
-    memState.offset = 0;
-    memState.items = [];
+    workspace.setRegion(region);
     void loadCluster(region);
     renderPanel();
-    void loadMemory(true);
+    void workspace.load(true);
   }
 
   function focusPoint(handle: string): void {
+    if (!sceneAvailable) return;
+    workspace.showTab('detail'); workspace.showPane('detail');
     const ni = neuronIndexByHandle.get(handle);
     if (ni !== undefined) neuronField?.setFlash(ni, 1);
     const pLocal = orbPos.get(handle);
@@ -1410,11 +1314,9 @@ export async function mountStar(root: HTMLElement): Promise<void> {
     controls.minDistance = 12;
     controls.maxDistance = 520;
     flyTo(new THREE.Vector3(0, 120, 320), new THREE.Vector3(0, 0, 0), 1.3);
-    memState.region = '';
-    memState.offset = 0;
-    memState.items = [];
+    workspace.setRegion('');
     renderPanel();
-    void loadMemory(true);
+    void workspace.load(true);
   }
 
   function goBack(): void {
@@ -1437,6 +1339,7 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   type Hit = { kind: 'orb'; handle: string } | { kind: 'mem'; region: string; entry: MemPoint };
 
   function pickAt(clientX: number, clientY: number): Hit | null {
+    if (!sceneAvailable) return null;
     const rect = renderer.domElement.getBoundingClientRect();
     const lx = clientX - rect.left;
     const ly = clientY - rect.top;
@@ -1445,22 +1348,20 @@ export async function mountStar(root: HTMLElement): Promise<void> {
     raycaster.setFromCamera(pointer, camera);
 
     // 1) 聚焦星系的实体球：屏幕空间挑最近
-    if (view3d.level === 'cluster' && view3d.region) {
-      const inst = clusterInst.get(view3d.region);
-      if (inst && inst.mesh.visible) {
+    for (const [region, inst] of clusterInst) {
+      if (inst.mesh.visible && inst.mesh.userData.pickable) {
         let best = -1;
         let bestD = 11;
         for (let i = 0; i < inst.list.length; i++) {
           inst.mesh.getMatrixAt(i, tmpM);
           tmpV.setFromMatrixPosition(tmpM).applyMatrix4(inst.mesh.matrixWorld).project(camera);
-          if (tmpV.z > 1) continue;
+          if (tmpV.z < -1 || tmpV.z > 1) continue;
           const sx = (tmpV.x * 0.5 + 0.5) * rect.width;
           const sy = (-tmpV.y * 0.5 + 0.5) * rect.height;
           const d = Math.hypot(sx - lx, sy - ly);
           if (d < bestD) { bestD = d; best = i; }
         }
-        if (best >= 0) return { kind: 'mem', region: view3d.region, entry: inst.list[best] };
-        return null;
+        if (best >= 0) return { kind: 'mem', region, entry: inst.list[best] };
       }
     }
 
@@ -1489,7 +1390,7 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   renderer.domElement.addEventListener('pointerup', (e) => {
     if (Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]) > 6) return;
     const hit = pickAt(e.clientX, e.clientY);
-    if (!hit) { goBack(); return; }
+    if (!hit) return;
     if (hit.kind === 'orb') focusPoint(hit.handle);
     else void showMemoryDetail(hit.entry.id, hit.region);
   });
@@ -1509,8 +1410,8 @@ export async function mountStar(root: HTMLElement): Promise<void> {
   });
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') goBack();
-  });
+    if (e.key === 'Escape' && !e.defaultPrevented) goBack();
+  }, listen);
 
   // ── 标签 ──
   let labelAcc = 0;
@@ -1550,21 +1451,21 @@ export async function mountStar(root: HTMLElement): Promise<void> {
     if (!graph) return;
     const s = graph.stats;
     const cells: Array<[string, string]> = [
-      ['识海点', String(s.points)],
-      ['有连接', s.linked + ' / ' + s.points],
-      ['连线', String((graph.links ?? []).length)],
-      ['记忆条数', String(graph.memory.total)],
+      ['记忆条目', String(graph.memory?.total ?? 0)],
+      ['识海经历', String(s.points)],
+      ['带情绪经历', String(s.mooded)],
+      ['已核对识海', Number.isFinite(s.verifiedPoints) ? String(s.verifiedPoints) : '未知'],
+      ['旧识海档案', Number.isFinite(s.archivePoints) ? String(s.archivePoints) : '未知'],
+      ['经历联系', String((graph.links ?? []).length)],
+      ['记忆连线', String((graph.memoryEdges?.same?.length ?? 0) + (graph.memoryEdges?.cross?.length ?? 0))],
+      ['已载星点', String(graph.memory.points.length)],
     ];
     el('ft-stat').innerHTML = cells.map(([k, v]) => `
       <div style="background:#0b1420;border:1px solid #16273c;border-radius:8px;padding:7px 9px;">
         <div style="font-size:17px;font-weight:600;color:#d6e8ff;line-height:1.2">${esc(v)}</div>
         <div style="font-size:11px;color:#6f8ba8;margin-top:1px">${esc(k)}</div>
       </div>`).join('');
-    const c = meta?.counts;
-    el('ft-caliber').innerHTML = c
-      ? `口径：可见 <b style="color:#bcd6f2">${c.visible}</b> 条（不含已合并 ${c.merged}、隐藏 ${c.hidden}）；库里共 ${c.rows} 行`
-      : '口径：加载中…';
-    el('ft-fresh').textContent = meta?.builtAt ? '数据 ' + fmtTime(meta.builtAt) : '数据 …';
+    el('ft-caliber').textContent = `记忆 ${graph.memory.total.toLocaleString('zh-CN')} 条 · 识海 ${s.points.toLocaleString('zh-CN')} 点`;
   }
 
   function renderBars(): void {
@@ -1572,7 +1473,8 @@ export async function mountStar(root: HTMLElement): Promise<void> {
     const regions = graph.memory?.regions ?? {};
     const vals = Object.keys(regions).map((k) => regions[k]);
     const max = Math.max(1, ...vals);
-    const bars = REGION_ORDER.filter((r) => regions[r]).map((r) => {
+    const order=[...REGION_ORDER,...Object.keys(regions).filter(region=>!REGION_ORDER.includes(region))];
+    const bars = order.filter((r) => regions[r]).map((r) => {
       const n = regions[r];
       const w = Math.max(2, (n / max) * 100);
       return `<div style="display:flex;align-items:center;gap:7px;margin-top:4px;font-size:11px;color:#9fb6cc;">
@@ -1586,35 +1488,23 @@ export async function mountStar(root: HTMLElement): Promise<void> {
 
   function renderLegend(): void {
     if (!graph) return;
-    const moods = graph.stats.moods ?? {};
-    const total = graph.stats.points;
-    const mooded = graph.stats.mooded;
-    const unknown = Math.max(0, total - mooded);
-    const items = Object.entries(moods).sort((a, b) => b[1] - a[1]);
-    const laili = graph.stats.laili ?? {};
-    el('ft-legend').innerHTML = `
-      <div style="font-size:12px;color:#9fc0e0;margin-bottom:5px">情绪（${total} 点：标了 ${mooded} · 未标 ${unknown}）</div>
-      <div style="display:flex;flex-wrap:wrap;gap:5px 10px;">
-        ${items.map(([m, n]) => `<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#b9cfe6"><i style="width:8px;height:8px;border-radius:50%;background:${MOOD_COLORS[m] ?? MOOD_UNKNOWN};display:inline-block"></i>${esc(m)} ${n}</span>`).join('')}
-        ${unknown ? `<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#8aa3bd"><i style="width:8px;height:8px;border-radius:50%;background:${MOOD_UNKNOWN};display:inline-block"></i>未标 ${unknown}</span>` : ''}
-      </div>
-      <div style="margin-top:8px;font-size:11px;color:#8298b0">
-        亲历 ${laili['亲历'] ?? 0} · 来历 ${laili['来历'] ?? 0} · 知识 ${laili['知识'] ?? 0}
-        <span style="color:#5d7089">（实心=亲历，空心=来历/知识）</span>
-      </div>`;
+    const regions=graph.memory?.regions??{};
+    const legend=Object.entries(regions).map(([region,count])=>'<span style="display:inline-flex;gap:5px;align-items:center;color:'+regionColor(region)+'"><i style="width:8px;height:8px;border-radius:50%;background:'+regionColor(region)+'"></i>'+esc(regionName(region))+' '+Number(count).toLocaleString('zh-CN')+'</span>').join('');
+    const moods=Object.entries(graph.stats.moods??{}).sort((a,b)=>b[1]-a[1]).map(([mood,count])=>'<span style="display:inline-flex;gap:5px;align-items:center;color:'+(MOOD_COLORS[mood]??MOOD_UNKNOWN)+'"><i style="width:8px;height:8px;border-radius:50%;background:'+(MOOD_COLORS[mood]??MOOD_UNKNOWN)+'"></i>'+esc(mood)+' '+count+'</span>').join('');
+    const kinds=Object.entries(graph.stats.kinds??{}).map(([kind,count])=>esc(KIND_NAMES[kind]??kind)+' '+count).join(' · ');
+    el('ft-legend').innerHTML='<div style="font-size:12px;color:#9fc0e0;margin-bottom:5px">记忆分类</div><div style="display:flex;flex-wrap:wrap;gap:6px 12px">'+legend+'</div>'+(moods?'<div style="font-size:12px;color:#9fc0e0;margin:10px 0 5px">情绪</div><div style="display:flex;flex-wrap:wrap;gap:6px 12px">'+moods+'</div>':'')+(kinds?'<div style="margin-top:8px;font-size:11px;color:#8ca9c5">'+kinds+'</div>':'');
   }
-
   function renderButtons(): void {
     const label = labelMode === 'near' ? '近处' : labelMode === 'all' ? '全部' : '关';
     el('ft-btns').innerHTML = `
       <button id="ft-rot" style="cursor:pointer;background:#12203a;border:1px solid #1e3a5f;color:#bcd6f2;border-radius:6px;padding:4px 10px;font:12px/1;">自转：${rotateOn ? '开' : '关'}</button>
       <button id="ft-reset" style="cursor:pointer;background:#12203a;border:1px solid #1e3a5f;color:#bcd6f2;border-radius:6px;padding:4px 10px;font:12px/1;">复位视角</button>
       <button id="ft-label" style="cursor:pointer;background:#12203a;border:1px solid #1e3a5f;color:#bcd6f2;border-radius:6px;padding:4px 10px;font:12px/1;">标注：${label}</button>`;
-    const rot = side.querySelector('#ft-rot') as HTMLButtonElement | null;
+    const rot = view.querySelector('#ft-rot') as HTMLButtonElement | null;
     if (rot) rot.onclick = () => { rotateOn = !rotateOn; renderButtons(); };
-    const res = side.querySelector('#ft-reset') as HTMLButtonElement | null;
+    const res = view.querySelector('#ft-reset') as HTMLButtonElement | null;
     if (res) res.onclick = () => backToPanorama();
-    const lab = side.querySelector('#ft-label') as HTMLButtonElement | null;
+    const lab = view.querySelector('#ft-label') as HTMLButtonElement | null;
     if (lab) lab.onclick = () => {
       labelMode = labelMode === 'near' ? 'all' : labelMode === 'all' ? 'off' : 'near';
       renderButtons();
@@ -1626,7 +1516,7 @@ export async function mountStar(root: HTMLElement): Promise<void> {
     const crumb = el('ft-crumb');
     if (view3d.level === 'panorama') {
       crumb.textContent = '全景';
-      panel.innerHTML = `<div style="font-size:11.5px;color:#7d9ab8;line-height:1.7">点中心的光团看某一条感受／念头；点外圈星系进去看那里的条目；点空白或按 <b>Esc</b> 逐级退回。</div>`;
+      panel.innerHTML = `<div style="font-size:11.5px;color:#7d9ab8;line-height:1.7">点中心的光团看某一条感受／念头；点外圈星系进去看那里的条目；按 <b>Esc</b> 逐级退回，点空白处保持当前层级。</div>`;
       return;
     }
     if (view3d.level === 'cluster') {
@@ -1642,11 +1532,11 @@ export async function mountStar(root: HTMLElement): Promise<void> {
             <button id="ft-back1" style="cursor:pointer;background:none;border:1px solid #1e3a5f;color:#9fc0e0;border-radius:5px;padding:2px 8px;font:11px/1.4;">返回全景</button>
           </div>
           <div style="margin-top:7px;font-size:11.5px;color:#a8c2dc;line-height:1.75">
-            <div>时间跨度：${esc(fmtTime(c.timeSpan.first))} → ${esc(fmtTime(c.timeSpan.last))}（${esc(fmtSpan(c.timeSpan.spanMs))}）</div>
-            <div>等级：${Object.entries(c.levels).map(([k, v]) => (k === 'important' ? '重要 ' : '普通 ') + v).join(' · ')}</div>
-            <div>平均权重：${c.weight.avg}${c.weight.nonDefault ? '（非默认 ' + c.weight.nonDefault + ' 条）' : ''}</div>
-            <div>命中合计：${c.hits.sum} 次 / ${c.hits.nonzero} 条</div>
-            <div>主要来源：${c.speakers.slice(0, 3).map((s) => esc(s.name) + ' ' + s.n).join(' · ') || '—'}</div>
+            ${c.timeSpan.first ? `<div>时间跨度：${esc(fmtTime(c.timeSpan.first))} → ${esc(fmtTime(c.timeSpan.last))}（${esc(fmtSpan(c.timeSpan.spanMs))}）</div>` : ''}
+            ${c.levels ? `<div>等级：${Object.entries(c.levels).map(([k, v]) => (k === 'important' ? '重要 ' : '普通 ') + v).join(' · ')}</div>` : ''}
+            ${c.weight ? `<div>平均权重：${c.weight.avg}${c.weight.nonDefault ? '（非默认 ' + c.weight.nonDefault + ' 条）' : ''}</div>` : ''}
+            ${c.hits ? `<div>命中合计：${c.hits.sum} 次${c.hits.nonzero !== undefined ? ' / ' + c.hits.nonzero + ' 条' : ''}</div>` : ''}
+            ${c.speakers?.length ? `<div>主要来源：${c.speakers.slice(0, 3).map((s) => esc(s.name) + ' ' + s.n).join(' · ')}</div>` : ''}
           </div>
         </div>` : `<div style="color:#7d9ab8;font-size:11.5px">正在读「${esc(regionName(view3d.region))}」…</div>`;
       const b1 = side.querySelector('#ft-back1') as HTMLButtonElement | null;
@@ -1658,214 +1548,52 @@ export async function mountStar(root: HTMLElement): Promise<void> {
       : '全景 / <b style="color:#cfe4ff">识海点</b>';
   }
 
-  function showOrbDetail(p: GraphPoint): void {
-    const after = p.moodAfter;
-    const chip = after
-      ? `<span title="${esc('事后由 ' + after.by + ' 于 ' + fmtTime(after.ts) + ' 补标')}" style="background:#4a2a12;border:1px solid #8a5a22;color:#f3c98b;border-radius:999px;padding:1px 7px;font-size:10.5px;">事后补</span>`
-      : '';
-    el('ft-panel').innerHTML = `
-      <div style="background:#0b1420;border:1px solid #16273c;border-radius:9px;padding:10px 11px;">
-        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-          <i style="width:9px;height:9px;border-radius:50%;background:${MOOD_COLORS[String(p.mood ?? '')] ?? MOOD_UNKNOWN}"></i>
-          <b style="color:#d6e8ff">${esc(p.mood || '未标情绪')}</b>${chip}
-          <span style="color:#6f8ba8;font-size:11px">#${esc(p.handle)}</span>
-          <div style="flex:1"></div>
-          <button id="ft-back2" style="cursor:pointer;background:none;border:1px solid #1e3a5f;color:#9fc0e0;border-radius:5px;padding:2px 8px;font:11px/1.4;">返回</button>
-        </div>
-        <div style="margin-top:7px;font-size:12px;color:#cfe4ff;line-height:1.7">${esc(p.gist ?? '')}</div>
-        ${p.feeling ? `<div style="margin-top:5px;font-size:11.5px;color:#a8c2dc">感受：${esc(p.feeling)}</div>` : ''}
-        ${p.thought ? `<div style="margin-top:3px;font-size:11.5px;color:#a8c2dc">念头：${esc(p.thought)}</div>` : ''}
-        <div style="margin-top:6px;font-size:11px;color:#7d9ab8">${esc(p.kind ?? '')} · ${esc(p.laili ?? '')} · 深度 ${Number(p.depth ?? 0).toFixed(2)} · 情绪强度 ${Number(p.emotion ?? 0).toFixed(2)}</div>
-        <div style="margin-top:3px;font-size:11px;color:#7d9ab8">${esc(fmtTime(p.ts))} · 连接 ${p.linkCount ?? 0} 条</div>
-        ${after ? `<div style="margin-top:6px;font-size:11px;color:#d6a86a">事后补标：${esc(after.by)} · ${esc(fmtTime(after.ts))}${after.reason ? ' · ' + esc(after.reason) : ''}</div>` : ''}
-        ${(p.pointers ?? []).length ? `<div style="margin-top:6px;font-size:11px;color:#8fb6ff">指向原话：${(p.pointers ?? []).slice(0, 4).map((x) => esc(x)).join('、')}</div>` : ''}
-      </div>`;
-    const b = side.querySelector('#ft-back2') as HTMLButtonElement | null;
-    if (b) b.onclick = () => goBack();
+  function showOrbDetail(point: GraphPoint): void {
+    void workspace.open(String(point.id ?? point.handle), '');
+  }
+
+  function locateMemory(id: string, region: string): void {
+    if (!sceneAvailable) return;
+    view3d.level = 'point'; view3d.id = id; view3d.region = region;
+    const core = graph?.points.find(point => point.id === id || point.handle === id);
+    const local = memStarPos.get(id) ?? (core ? orbPos.get(core.handle) : undefined);
+    if (!local) return; // A paged entry need not be in the sampled 3D scene.
+    const matrix = core ? coreGroup.matrixWorld : memoryGroup.matrixWorld;
+    const position = local.clone().applyMatrix4(matrix);
+    const outward = position.clone().sub(controls.target).normalize();
+    flare.position.copy(position); flare.visible = true;
+    flyTo(position.clone().addScaledVector(outward, 22).add(new THREE.Vector3(0, 5, 0)), position, .2);
   }
 
   async function showMemoryDetail(id: string, region: string): Promise<void> {
-    view3d.level = 'point';
-    view3d.region = region;
-    view3d.id = id;
-    renderPanel();
-    const panel = el('ft-panel');
-    panel.innerHTML = `<div style="color:#7d9ab8;font-size:11.5px">正在读 ${esc(id)} …</div>`;
-    try {
-      const r = await fetch('/api/entry?id=' + encodeURIComponent(id));
-      const d = (await r.json()) as EntryDetail;
-      if (d.error) {
-        panel.innerHTML = `<div style="color:#fca5a5">${esc(d.error)}</div>`;
-        return;
-      }
-      panel.innerHTML = `
-        <div style="background:#0b1420;border:1px solid #16273c;border-radius:9px;padding:10px 11px;">
-          <div style="display:flex;align-items:center;gap:7px;">
-            <i style="width:9px;height:9px;border-radius:50%;background:${regionColor(d.region)}"></i>
-            <b style="color:#d6e8ff">${esc(regionName(d.region))}</b>
-            <span style="color:#6f8ba8;font-size:11px">${d.level === 'important' ? '重要' : '普通'}${d.weight !== 1 ? ' · 权重 ' + d.weight : ''}${d.hits ? ' · 命中 ' + d.hits : ''}</span>
-            <div style="flex:1"></div>
-            <button id="ft-back3" style="cursor:pointer;background:none;border:1px solid #1e3a5f;color:#9fc0e0;border-radius:5px;padding:2px 8px;font:11px/1.4;">返回</button>
-          </div>
-          <div style="margin-top:7px;font-size:12px;color:#cfe4ff;line-height:1.75;white-space:pre-wrap;">${esc(d.text)}</div>
-          <div style="margin-top:6px;font-size:11px;color:#7d9ab8">${esc(fmtTime(d.t))} · ${esc(d.id)}</div>
-          <div style="margin-top:5px;font-size:11px;color:#8fb6ff">${esc(d.src?.chat ?? '')}${d.src?.file ? ' · ' + esc(d.src.file) : ''}${d.src?.line ? ':' + d.src.line : ''}${spkLabel(d.src) ? ' · ' + spkLabel(d.src) : ''}</div>
-          ${d.srcLine?.raw ? `<div style="margin-top:6px;padding:6px 8px;background:#060d16;border-left:2px solid #1e3a5f;font:11px/1.6 ui-monospace,monospace;color:#93aec9;white-space:pre-wrap;">${esc(d.srcLine.raw)}</div>` : ''}
-          ${d.truncated ? `<div style="margin-top:5px;font-size:10.5px;color:#b8863f">正文写入时被截到 ${d.textLen} 字（原句见上面源行）</div>` : ''}
-        </div>`;
-      const b = side.querySelector('#ft-back3') as HTMLButtonElement | null;
-      if (b) b.onclick = () => goBack();
-    } catch {
-      panel.innerHTML = `<div style="color:#fca5a5">读不到 ${esc(id)}</div>`;
-    }
+    await workspace.open(id, region);
   }
 
   // ── 记忆列表 ──
   async function loadCluster(region: string): Promise<void> {
+    const generation = sceneGeneration;
     try {
-      const r = await fetch('/api/cluster?region=' + encodeURIComponent(region) + '&limit=200');
-      const d = (await r.json()) as ClusterDetail;
-      if (d && d.region === region) {
+      const r = await fetch('/api/cluster?region=' + encodeURIComponent(region) + '&limit=200', { cache: 'no-store', signal: lifetime.signal });
+      const d = await readStarResponse(r) as ClusterDetail;
+      if (!disposed && generation === sceneGeneration && d && d.region === region) {
         clusterCache.set(region, d);
         if (view3d.level === 'cluster' && view3d.region === region) renderPanel();
       }
-    } catch { /* 忽略 */ }
-  }
-
-  /** 说话人标签：昵称 + 账号尾号（同名的人靠尾号区分） */
-  function spkLabel(src?: MemRow['src']): string {
-    if (!src) return '';
-    const name = String(src.senderName ?? src.speaker ?? '').trim();
-    const id = String(src.senderId ?? '').trim();
-    const tail = id ? ` #${id.slice(-4)}` : '';
-    return name ? esc(name) + tail : tail.trim();
-  }
-
-  function rowHtml(m: MemRow): string {
-    const sp = spkLabel(m.src);
-    const file = m.src?.file ? esc(m.src.file) + (m.src.line ? ':' + m.src.line : '') : '';
-    const meta2 = [sp, file].filter(Boolean).join(' · ');
-    const unverified = m.selfUnverified
-      ? '<span style="color:#b8863f" title="这条没有账号标记，无法证实是不是我自己说的">未证实</span>'
-      : '';
-    return `<div data-id="${esc(m.id)}" style="padding:7px 0;border-bottom:1px solid #101c2c;cursor:pointer;">
-      <div style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:#6f8ba8;">
-        <span style="background:${regionColor(m.region)}22;border:1px solid ${regionColor(m.region)}66;color:${regionColor(m.region)};border-radius:4px;padding:0 5px;">${esc(regionName(m.region))}</span>
-        <span>${esc(fmtTime(m.t))}</span>
-        ${m.level === 'important' ? '<span style="color:#f0c972">重要</span>' : ''}
-        ${unverified}
-        <span style="flex:1"></span>
-        ${m.hits ? '<span>命中 ' + m.hits + '</span>' : ''}
-      </div>
-      <div style="margin-top:3px;font-size:12px;color:#c3d8ee;line-height:1.55;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(m.text)}</div>
-      ${meta2 ? `<div style="margin-top:2px;font-size:10.5px;color:#5d7489">${meta2}</div>` : ''}
-    </div>`;
-  }
-
-  function renderList(): void {
-    const list = el('ft-list');
-    list.innerHTML = memState.items.map(rowHtml).join('') ||
-      `<div style="padding:12px 0;color:#6f8ba8;font-size:11.5px">没有匹配的条目</div>`;
-    for (const node of Array.from(list.querySelectorAll('[data-id]'))) {
-      (node as HTMLElement).onclick = () => {
-        const id = (node as HTMLElement).dataset.id ?? '';
-        const row = memState.items.find((x) => x.id === id);
-        if (row) void showMemoryDetail(row.id, row.region);
-      };
-    }
-    el('ft-mem-count').textContent = memState.total ? `已载 ${memState.items.length} / 共 ${memState.total} 条` : '';
-    const more = el('ft-more');
-    if (memState.items.length < memState.total) {
-      more.innerHTML = `<button id="ft-more-btn" style="width:100%;cursor:pointer;background:#0e1b2c;border:1px solid #1b2c44;color:#9fc0e0;border-radius:6px;padding:6px;font:12px/1;">继续加载（已 ${memState.items.length} / ${memState.total}）</button>`;
-      const b = side.querySelector('#ft-more-btn') as HTMLButtonElement | null;
-      if (b) b.onclick = () => void loadMemory(false);
-    } else {
-      more.innerHTML = '';
-    }
-  }
-
-  async function loadMemory(reset: boolean): Promise<void> {
-    if (memState.loading) return;
-    memState.loading = true;
-    if (reset) { memState.offset = 0; memState.items = []; }
-    try {
-      const qs = new URLSearchParams();
-      qs.set('offset', String(memState.offset));
-      qs.set('limit', String(memState.limit));
-      if (memState.region) qs.set('region', memState.region);
-      if (memState.q) qs.set('q', memState.q);
-      const r = await fetch('/api/memory?' + qs.toString());
-      const d = (await r.json()) as { total: number; all: number; items: MemRow[]; regions: Record<string, number> };
-      memState.total = d.total;
-      memState.all = d.all;
-      memState.items = memState.items.concat(d.items ?? []);
-      memState.offset = memState.items.length;
-      renderChips(d.regions ?? {});
-      renderList();
-    } catch (e) {
-      el('ft-list').innerHTML = `<div style="color:#fca5a5;font-size:11.5px">读取失败：${esc(String(e))}</div>`;
-    } finally {
-      memState.loading = false;
-    }
-  }
-
-  function renderChips(regions: Record<string, number>): void {
-    const chips: Array<[string, string, number]> = [['', '全部', memState.all]];
-    for (const r of REGION_ORDER) if (regions[r]) chips.push([r, regionName(r), regions[r]]);
-    for (const r of Object.keys(regions)) if (!REGION_ORDER.includes(r)) chips.push([r, regionName(r), regions[r]]);
-    const box = el('ft-chips');
-    box.innerHTML = chips.map(([key, label, n]) => {
-      const on = memState.region === key;
-      const c = key ? regionColor(key) : '#7d9ab8';
-      return `<button data-region="${esc(key)}" style="cursor:pointer;background:${on ? c + '33' : '#0c1522'};border:1px solid ${on ? c : '#1b2c44'};color:${on ? '#e6f2ff' : '#9fb6cc'};border-radius:999px;padding:2px 9px;font:11px/1.5;">${esc(label)} ${n}</button>`;
-    }).join('');
-    for (const node of Array.from(box.querySelectorAll('[data-region]'))) {
-      (node as HTMLElement).onclick = () => {
-        const region = (node as HTMLElement).dataset.region ?? '';
-        if (region) focusCluster(region);
-        else backToPanorama();
-      };
-    }
+    } catch (error) { if (isStarAccessError(error)) workspace.unavailable(error); }
   }
 
   function renderSelfCheck(): void {
-    const c = meta?.counts;
-    if (!c) return;
-    el('ft-selfcheck').innerHTML = `数据自检：已合并 ${c.merged} · 隐藏 ${c.hidden} · 字段异常 ${c.degraded} · 库行数 ${c.rows}
-      <span style="color:#456080">｜星云与星尘颗粒是装饰，其余全部来自真实字段</span>`;
+    const archives=graph?.stats.archivePoints??0;
+    el('ft-selfcheck').textContent='外圈按记忆分类分布，中心呈现经历与感受，连线串起联系和原话。'+(archives?`其中 ${archives} 个是仅供可视的旧识海档案，原文引用未完全核对，不用于自动召回，也不代表可信的主人原话。`:'');
   }
-
   // ── 加载 ──
   async function loadAll(): Promise<void> {
-    try {
-      const g = await fetch('/api/graph').then((r) => r.json() as Promise<GraphData>);
-      const m = await fetch('/api/meta').then((r) => r.json() as Promise<MetaData>);
-      graph = g;
-      meta = m;
-      buildScene(g);
-      renderStats();
-      renderBars();
-      renderLegend();
-      renderButtons();
-      renderPanel();
-      renderSelfCheck();
-      await loadMemory(true);
-    } catch (e) {
-      fail('加载失败：' + String(e));
-    }
+    await graphRefresh.refresh(true);
+    if (disposed || !graph) return;
+    try { const response=await fetch('/api/meta',{cache:'no-store',signal:lifetime.signal});meta=await readStarResponse(response) as MetaData;if(graph)renderSelfCheck(); } catch (error) { if(isStarAccessError(error))workspace.unavailable(error); }
   }
 
-  const reloadBtn = side.querySelector('#ft-reload') as HTMLButtonElement | null;
-  if (reloadBtn) reloadBtn.onclick = () => void loadAll();
-  let qTimer = 0;
-  const qInput = side.querySelector('#ft-q') as HTMLInputElement | null;
-  if (qInput) {
-    qInput.addEventListener('input', (e) => {
-      const v = (e.target as HTMLInputElement).value;
-      window.clearTimeout(qTimer);
-      qTimer = window.setTimeout(() => { memState.q = v.trim(); void loadMemory(true); }, 260);
-    });
-  }
+  workspace.reload.addEventListener('click', () => { void loadAll(); }, listen);
 
   // ── 循环 ──
   let intro = 1;
@@ -1881,17 +1609,19 @@ export async function mountStar(root: HTMLElement): Promise<void> {
     // LineMaterial 的粗细是按 resolution 换算的，resize 必须跟着更新
     refreshLineResolution();
   }
-  new ResizeObserver(resize).observe(view);
+  const resizeObserver = new ResizeObserver(resize);
+  resizeObserver.observe(view);
   resize();
+  let frameId = 0;
 
   function frame(now: number): void {
+    if (disposed || document.hidden) { frameId = 0; return; }
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
     uTime.value = now / 1000;
     nucleus.material.uniforms.uTime.value = now / 1000;
     neuronField?.update(dt);
     clusterNeuron?.update(dt);
-    updateSparks(dt);
 
     // 真实变化的可见反馈：光环外扩 + 核闪光衰减
     if (flashRings.length) {
@@ -1921,8 +1651,7 @@ export async function mountStar(root: HTMLElement): Promise<void> {
       if (k >= 1) fly.active = false;
     }
 
-    if (rotateOn) memoryGroup.rotation.y += dt * 0.028;
-    coreGroup.rotation.y += dt * 0.008;
+    if (rotateOn && !reducedMotion.matches && sceneAvailable) { memoryGroup.rotation.y += dt * 0.028; coreGroup.rotation.y += dt * 0.008; }
     // 跨两层的线跟着两组的自转角走（内部有角度阈值，没转够什么都不做）
     syncBridge();
     // 拉远时核心的线略收一点、凑近了更实——只跟相机，不是假动画
@@ -1931,7 +1660,7 @@ export async function mountStar(root: HTMLElement): Promise<void> {
       for (const m of coreLineMats) m.opacity = 0.5 * atten;
     }
     const sky = scene.getObjectByName('sky');
-    if (sky) sky.rotation.y += dt * 0.002;
+    if (sky && rotateOn && !reducedMotion.matches) sky.rotation.y += dt * 0.002;
 
     bloom.strength = 0.5 + Math.sin(now / 1000 * 0.6) * 0.05;
     coreLight.position.set(0, Math.sin(now / 1000 * 0.5) * 3, 0);
@@ -1949,12 +1678,22 @@ export async function mountStar(root: HTMLElement): Promise<void> {
 
     controls.update();
     composer.render();
-    requestAnimationFrame(frame);
+    frameId = requestAnimationFrame(frame);
   }
 
   camera.position.set(0, 260, 620);
   flyTo(new THREE.Vector3(0, 120, 320), new THREE.Vector3(0, 0, 0), 2.2);
-  requestAnimationFrame(frame);
+  frameId = requestAnimationFrame(frame);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { cancelAnimationFrame(frameId); frameId = 0; }
+    else if (!disposed && !frameId) { last = performance.now(); frameId = requestAnimationFrame(frame); void graphRefresh.refresh(); }
+  }, listen);
+  window.addEventListener('pagehide', () => {
+    disposed = true; lifetime.abort(); workspace.dispose(); disposeRuntime?.();
+    window.clearInterval(graphTimer); window.clearInterval(deltaTimer);
+    cancelAnimationFrame(frameId); resizeObserver.disconnect(); controls.dispose();
+    clearGroup(coreGroup); clearGroup(memoryGroup); clearGroup(bridgeGroup); composer.dispose(); renderer.dispose();
+  }, { once: true });
 
   await loadAll();
 }

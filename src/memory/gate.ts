@@ -19,7 +19,7 @@ import type { Entry } from './store.ts';
 // 【W1】会话身份的**唯一真源**搬到 privacy.ts。gate 是闸门不是身份定义，
 // 迁移脚本 / 命题归属 / 定 scope 都从 privacy.ts 取，避免"迁移脚本 import 检索模块"的反向依赖。
 // 这里保留 re-export，是为了不打断 world.ts 与既有单测的 import 路径。
-import { scopeKeyOf, convKind, canTranscribe } from './privacy.ts';
+import { scopeKeyOf, convKind, canTranscribe, resolveConv, isPetConv } from './privacy.ts';
 export { scopeKeyOf, normConv, convKind, canSee, canTranscribe } from './privacy.ts';
 
 export type GateOpts = {
@@ -28,6 +28,13 @@ export type GateOpts = {
   now?: number;
   entries?: Iterable<Entry>;
   echoWindowMin?: number;
+  /**
+   * 「刚说过」回声判据拿谁去比：
+   *  · 'hit'（默认，2026-11-09 修）—— 候选正文 vs 最近同会话正文：只有「这条刚被说过」才丢；
+   *  · 'query' —— 旧口径（query vs 最近同会话）：query 自己就在最近集合里，恒命中 → 整批清空。
+   * 82 题实测：'query' 口径下 98.4% 的回合一条都注不进去。
+   */
+  echoRecentScope?: 'hit' | 'query';
   minShared?: number;
   /** 允许跨会话召回（默认 false：群里只想起本群的事，私聊可以想全部） */
   crossChat?: boolean;
@@ -73,33 +80,41 @@ const OWNER_QQ_DEFAULT = '';
 export function crossAllowed(hitChat: string, targetChat: string, ownerQq: string, aliases?: ChatAlias, crossChatOpt?: boolean): boolean {
   if (!hitChat) return false;
   if (crossChatOpt === true) return true; // 调用方显式放开（内部/调试用）
-  if (scopeKeyOf(hitChat, aliases) === scopeKeyOf(targetChat, aliases)) return true;
+  /**
+   * 2026-11-09 修（别名不一致）：先把两边的**地址**解出来再判。
+   * 归档文件名口径 `私聊-1476831728` / `桌宠-local` 会原样进 `src.chat`，
+   * 不解析就会：① `私聊-<主人号>` 被当群 → 被 isOwnerNumberedGroup 硬拦（25 条查不回来）；
+   * ② `桌宠-local` 既不是 pet 也不是 private → 桌宠与主人私聊互相看不见（4,779 条）。
+   */
+  const hAddr = resolveConv(hitChat, aliases);
+  const tAddr = resolveConv(targetChat, aliases);
+  if (scopeKeyOf(hAddr, aliases) === scopeKeyOf(tAddr, aliases)) return true;
 
-  const hKind = convKind(hitChat, aliases);
-  const tKind = convKind(targetChat, aliases);
+  const hKind = convKind(hAddr, aliases);
+  const tKind = convKind(tAddr, aliases);
   if (hKind === 'group' && tKind === 'group') return false;
 
   const isOwnerPrivate = (chat: string) => {
     const m = /^private[:_.](\d{5,})$/i.exec(chat);
     return !!m && m[1] === ownerQq;
   };
-  const isPet = (chat: string) => chat === 'pet' || chat === 'desktop-pet' || chat === '桌宠';
+  const isPet = (chat: string) => isPetConv(chat);
   /** 群号恰好等于主人 QQ 号的群 —— 必须和主人私聊区分开（历史 V1 修过这个坑）。 */
   const isOwnerNumberedGroup = (chat: string) => {
     const m = /^group[:_.](\d{5,})$/i.exec(chat);
     return !!m && m[1] === ownerQq;
   };
   // 群号=QQ号这种"同名不同场子"必须硬拦
-  if (isOwnerNumberedGroup(hitChat) || isOwnerNumberedGroup(targetChat)) return false;
+  if (isOwnerNumberedGroup(hAddr) || isOwnerNumberedGroup(tAddr)) return false;
 
   /** 主人这一侧：主人私聊 或 桌宠（两者等价，主人 10-28 定的）。 */
   const onOwnerSide = (chat: string) => isOwnerPrivate(chat) || isPet(chat);
 
   // 主人这一侧 ↔ 主人这一侧（私聊 ↔ 桌宠）
-  if (onOwnerSide(hitChat) && onOwnerSide(targetChat)) return true;
+  if (onOwnerSide(hAddr) && onOwnerSide(tAddr)) return true;
   // 主人这一侧 ↔ 群（双向都放，但只给转述）
-  if (onOwnerSide(hitChat) && tKind === 'group') return true;
-  if (hKind === 'group' && onOwnerSide(targetChat)) return true;
+  if (onOwnerSide(hAddr) && tKind === 'group') return true;
+  if (hKind === 'group' && onOwnerSide(tAddr)) return true;
 
   return false; // 其它一切不行（含第三方私聊 ↔ 主人这一侧/群）
 }
@@ -249,7 +264,7 @@ export function gateHits(hits: Hit[], opts: GateOpts): GateResult {
   const dfTab = opts.entries ? dfTable(opts.entries) : null;
 
   // 同会话「刚说过」的文本集合（用于回声判断，不依赖 id 对得上）
-  const recentSameChat: { t: number; text: string }[] = [];
+  const recentSameChat: { t: number; id: string; text: string }[] = [];
   if (opts.entries) {
     for (const e of opts.entries) {
       if (!e || e.invalid || e.hidden) continue;
@@ -264,7 +279,7 @@ export function gateHits(hits: Hit[], opts: GateOpts): GateResult {
       const t = Date.parse(String(e.t || e.src?.t || ''));
       if (!Number.isFinite(t) || now - t > echoWindowMs) continue;
       if (now - t < -5 * 60 * 1000) continue;
-      recentSameChat.push({ t, text: String(e.text || '') });
+      recentSameChat.push({ t, id: String(e.id ?? ''), text: String(e.text || '') });
     }
   }
 
@@ -297,9 +312,9 @@ export function gateHits(hits: Hit[], opts: GateOpts): GateResult {
       const same = hc && scopeKeyOf(hc, opts.aliases) === scopeKeyOf(targetChat, opts.aliases);
       // 严格模式（自动回想默认开）：只认同一个场子；主人口袋侧（主人私聊 ↔ 桌宠）互相认。
       const ownerSide = (c: string): boolean => {
-        const s = String(c || '');
-        if (s === 'pet' || s === 'desktop-pet' || s === '桌宠') return true;
-        const m = /^private[:_.](\d{5,})$/i.exec(s);
+        const addr = resolveConv(String(c || ''), opts.aliases);
+        if (isPetConv(addr)) return true;
+        const m = /^private[:_.](\d{5,})$/i.exec(addr);
         return !!m && !!ownerQq && m[1] === ownerQq;
       };
       const ok = opts.strictSameScope === true
@@ -317,10 +332,21 @@ export function gateHits(hits: Hit[], opts: GateOpts): GateResult {
     // G1 回声：与当前消息几乎相同
     const sameText = hNorm.length >= 4 && (hNorm === qNorm || hNorm.includes(qNorm) || qNorm.includes(hNorm));
     const near = jaccard(qBi, bigrams(h.text)) >= 0.8;
-    const recentEcho = recentSameChat.some((r) => {
-      const rb = bigrams(r.text);
-      return jaccard(qBi, rb) >= 0.8;
-    });
+    /**
+     * 「刚说过」判据（2026-11-09 修）：
+     *
+     * 原实现拿 **query** 去比同会话最近 10 分钟的条目，而 query 自己就是最近说的话
+     * （入库后才回想，或本回合刚入库）→ 恒命中 → **每一条候选都被判回声**。
+     * 68 题回放 + 生产实测都指向同一件事：空手率 98.4%、平均注入 0.02 条 ——
+     * 召回层算得再准也没用，闸门第一道就把整批清空。
+     *
+     * 正确语义是「这条候选是不是刚在对话里说过」：拿 **h.text** 去比。
+     * `echoRecentScope:'query'` 保留旧口径，只用于回滚/A-B。
+     */
+    const recentEcho = opts.echoRecentScope === 'query'
+      ? recentSameChat.some((r) => jaccard(qBi, bigrams(r.text)) >= 0.8)
+      // 比的时候**要排掉候选自己** —— 否则「10 分钟内入库的条目」全都跟自己相似，整批照旧清空。
+      : recentSameChat.some((r) => r.id !== String(h.id ?? '') && jaccard(bigrams(h.text), bigrams(r.text)) >= 0.8);
     if ((sameText && qNorm.length >= 6) || near || recentEcho) {
       droppedEcho += 1;
       continue;

@@ -97,6 +97,12 @@ export interface PurposeConfig {
   minMaterials: number;
   /** 一次最多考虑几个候选 */
   maxCandidates: number;
+  /**
+   * 冲动达到多少才允许真的开口（0~1）。
+   * 2026-11-11 加：主人说"主动找我说话有点生硬"，把写死的 0.45 提成可配的 0.6 ——
+   * 频率降下来，能开的口都是"真的有话说"的那种。
+   */
+  urgeThreshold?: number;
 }
 
 export const DEFAULT_PURPOSE_CONFIG: PurposeConfig = {
@@ -115,6 +121,8 @@ export const DEFAULT_PURPOSE_CONFIG: PurposeConfig = {
   idleThresholdMs: 30 * 60 * 1000,
   minMaterials: 2,
   maxCandidates: 6,
+  // 2026-11-11：开口门槛 0.45 → 0.6（主人嫌生硬）；线上真值在 config.json 的 brain.purpose
+  urgeThreshold: 0.6,
 };
 
 export const EMPTY_STATE: PurposeState = {
@@ -235,8 +243,11 @@ export function collectMaterials(input: CollectInput): Material[] {
     const needs = needsOfText(e.text);
     const need: Need = needs[0] ?? 'connect';
 
-    // 新鲜度：今天 1.0，昨天 0.6，更早线性掉到 0.2
-    const fresh = age < 86400 * 1000 ? 1.0 : age < 2 * 86400 * 1000 ? 0.6 : Math.max(0.2, 1 - age / lookback);
+    // 新鲜度：按「半衰期 6 小时」指数衰减（2026-11-11 修）。
+    // 旧写法 `age < 86400*1000 ? 1.0`：12 小时前的旧指令和十分钟前的话同分，
+    // 重启后立刻拿旧话题开口（11-11 15:37 那次「换构图」事故就是这么来的）。
+    // 现在：0h→1.0、6h→0.50、12h→0.25、24h→0.06，最低 0.05。
+    const fresh = Math.max(0.05, Math.pow(0.5, age / (6 * 3600 * 1000)));
 
     // 和主人相关加分
     const isOwner = String(e.src?.chat || '').startsWith('private:') && String(e.src?.chat || '').includes(cfg.ownerQq);
@@ -350,13 +361,17 @@ export function evaluatePurposeTick(input: EvaluateInput): EvaluateResult {
 
   // 三个冲动合成
   const gapScore = Number.isFinite(sinceFire) ? Math.min(1, sinceFire / cfg.gapMaxMs) : 1;
-  const idleScore = lastAny ? Math.min(1, (now - lastAny) / (cfg.gapMaxMs * 1.5)) : 1;
+  // lastAny=0 只说明「刚启动、事件还没回填」，不代表她安静了很久。
+  // 旧写法给满分 1 → 重启后 idleScore 顶满、busy 闸失效，开机 4 秒就开口（2026-11-11 事故）。
+  const idleScore = lastAny ? Math.min(1, (now - lastAny) / (cfg.gapMaxMs * 1.5)) : 0.3;
   const best = materials[0];
   const materialScore = best.salience;
   const urge = Math.max(0, Math.min(1, gapScore * 0.45 + idleScore * 0.25 + materialScore * 0.30));
 
-  if (urge < 0.45) {
-    return { ...base, urge, blockedBy: 'urge-low', why: `冲动 ${urge.toFixed(2)} 不到 0.45` };
+  // 门槛可配（2026-11-11：主人要求降低开口频率与强度，默认 0.45 → 0.6）
+  const urgeThreshold = typeof cfg.urgeThreshold === 'number' ? cfg.urgeThreshold : 0.45;
+  if (urge < urgeThreshold) {
+    return { ...base, urge, blockedBy: 'urge-low', why: `冲动 ${urge.toFixed(2)} 不到 ${urgeThreshold.toFixed(2)}` };
   }
 
   // 选行动：主人相关 → 关心/追问；媒体 → 分享；其他 → 好奇

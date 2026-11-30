@@ -17,8 +17,8 @@
  *
  * 只读：不写任何文件，结果打到 stdout。
  */
-import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
-import { join, basename, relative } from 'node:path';
+import { readFileSync, readdirSync, lstatSync, existsSync } from 'node:fs';
+import { join, basename, relative, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = process.env.FISH_MEMORY_DIR || "";
@@ -46,6 +46,28 @@ const SECTION_RULES = [
 const SECTION_DEFAULT = { level: 'l2', kind: 'fact', decay: ['medium', 180], sal: 0.50 };
 
 // ── 头部解析 ──────────────────────────────────────────────────
+/**
+ * 文件名里的真实场子地址（world.ts 归档命名：`群-915679169.md` / `私聊-1476831728.md`）。
+ * 2026-11-10（W13）：归档 md 大多**没有 H1**，第一条就是流水行；有 H1 的那几天
+ * 写的是**页面模板标题**（`# 时间线（索引：时刻 + 场子 + 谁 + 正文前 15 字）`）。
+ * 原来 chatKey 一律走 `h.sessionName || basename(filename)`，于是造出 16,100 条
+ * `n时间线（索引：…）` 假场子 —— 跨会话闸 100% 剔掉，白占词表还拖慢检索。
+ * 所以文件名能给出地址时优先用文件名。
+ */
+const VENUE_GROUP_FILE_RE = /^(?:群|group)[-_](\d{5,12})(?:[-_.].*)?$/i;
+const VENUE_PRIVATE_FILE_RE = /^(?:私聊|私信|private)[-_](\d{5,12})(?:[-_.].*)?$/i;
+/** 页面模板标题（不是场子名）：日结时间线、交接页、流水、牌局账、星邮之类 */
+const PAGE_TITLE_RE = /索引|时间线|交接页|HANDOFF|SESSION_STATE|牌局账|星邮|STARPOST|流水|日报|周报/i;
+
+export function venueKeyFromFilename(filename) {
+  const base = basename(filename, '.md');
+  const g = VENUE_GROUP_FILE_RE.exec(base);
+  if (g) return 'g' + g[1];
+  const p = VENUE_PRIVATE_FILE_RE.exec(base);
+  if (p) return 'p' + p[1];
+  return null;
+}
+
 export function parseHeader(line, filename, day) {
   const h = { raw: line ?? null, sessionName: null, peerName: null, qq: null, date: null,
               privacy: null, chatKey: null, form: 'D' };
@@ -79,11 +101,15 @@ export function parseHeader(line, filename, day) {
   }
 
   // chatKey：群用 g<QQ>，私聊用 p<QQ>，桌宠用 pet，其余用 n<归一名字>
+  // 2026-11-10（W13）顺序：桌宠 → 文件名里的地址 → 头部里的 QQ → 名字（跳过页面模板标题）
+  const fileVenue = venueKeyFromFilename(filename);
   if (h.privacy === 'pet') h.chatKey = 'pet';
-  else if (h.qq && (h.privacy === 'group')) h.chatKey = 'g' + h.qq;
-  else if (h.qq && (h.privacy === 'private')) h.chatKey = 'p' + h.qq;
+  else if (fileVenue) h.chatKey = fileVenue;
+  else if (h.qq) h.chatKey = (h.privacy === 'private' ? 'p' : 'g') + h.qq;
   else {
-    const nm = (h.sessionName || basename(filename, '.md')).replace(/[，,。！!？?、\s]/g, '');
+    // 模板标题当名字会造出假场子（16.1k 条）→ 退回文件名
+    const nameLike = !!h.sessionName && !PAGE_TITLE_RE.test(h.sessionName);
+    const nm = String(nameLike ? h.sessionName : basename(filename, '.md')).replace(/[，,。！!？?、\s]/g, '');
     h.chatKey = 'n' + nm.slice(0, 24);
   }
   return h;
@@ -117,16 +143,15 @@ function splitBullet(raw) {
 }
 
 // ── 主解析 ────────────────────────────────────────────────────
-export function parseFile(path) {
+export function parseFile(path, root = ROOT, raw = readFileSync(path, 'utf8')) {
   const day = basename(join(path, '..'));
   const filename = basename(path);
-  const raw = readFileSync(path, 'utf8');
   const lines = raw.split(/\r?\n/);
 
   const header = parseHeader(lines[0]?.startsWith('# ') ? lines[0] : null, filename, day);
 
   const state = {
-    file: relative(ROOT, path).replace(/\\/g, '/'),
+    file: relative(root, path).replace(/\\/g, '/'),
     day, chatKey: header.chatKey, session: header,
     propositions: [], profiles: [],
     stats: { totalLines: lines.length, sections: [], bullets: 0, proseBullets: 0, flowLines: 0,
@@ -144,11 +169,12 @@ export function parseFile(path) {
       text: o.text, title: o.title, kind: o.kind, epistemic: o.epistemic, level: o.level,
       subject: o.subject, scope: { chatKey: header.chatKey, chatName: header.sessionName || filename.replace(/\.md$/, ''),
                                    privacy: header.privacy, crossOk: header.privacy === 'group' },
-      when: { kind: 'point', from: header.date || day, to: null, text: `${day} 日结` },
+      when: { kind: 'document-date', from: header.date || day, to: null, text: `${day} 日结（文档日期，事件时刻未知）` },
       decay: { class: o.decay[0], tauDays: o.decay[1] },
       confidence: o.confidence, salience: o.salience,
-      evidence: [{ file: state.file, line: o.line, at: null, speaker: 'Coo(日结)', quote: o.quote }],
-      support: { n: (o.quote.match(/「[^」]+」/g) || []).length || 1, speakers: 1, days: 1 },
+      evidence: [{ file: state.file, line: o.line, at: null, speaker: null, author: 'Coo',
+                   kind: 'authored-digest', speakerStatus: 'unknown', timeStatus: 'document-date', quote: o.quote }],
+      support: { n: 1, speakers: 0, days: 1 },
       status: 'active', conflictWith: [],
       section: o.section, srcWindow: { day, chatKey: header.chatKey, chunk: 'digest', builder: 'l2a-v1' },
       builtAt: new Date().toISOString(), model: 'none(l2a-rule)',
@@ -287,11 +313,25 @@ export function parseFile(path) {
 export function collectMdFiles(memoryDir: string): string[] {
   const out: string[] = [];
   if (!existsSync(memoryDir)) return out;
-  const walk = (dir: string) => {
+  for(let path=resolve(memoryDir);;path=dirname(path)){
+    if(lstatSync(path).isSymbolicLink())throw Error('UNSAFE_L2A_SOURCE');
+    if(dirname(path)===path)break;
+  }
+  let visited=0;
+  const walk = (dir: string, depth=0) => {
+    if(depth>32)throw Error('L2A_SOURCE_CAPACITY');
     for (const e of readdirSync(dir)) {
+      if(++visited>10000)throw Error('L2A_SOURCE_CAPACITY');
+      if(e.startsWith('.'))continue;
       const p = join(dir, e);
-      if (statSync(p).isDirectory()) walk(p);
-      else if (e.endsWith('.md') && /^\d{4}-\d{2}-\d{2}$/.test(basename(dir))) out.push(p);
+      const stat=lstatSync(p);
+      if(stat.isSymbolicLink())throw Error('UNSAFE_L2A_SOURCE');
+      if (stat.isDirectory()) walk(p,depth+1);
+      else if (e.endsWith('.md') && /^\d{4}-\d{2}-\d{2}$/.test(basename(dir))) {
+        if(!stat.isFile()||stat.nlink!==1)throw Error('UNSAFE_L2A_SOURCE');
+        if(stat.size>4*1024*1024||out.length>=1024)throw Error('L2A_SOURCE_CAPACITY');
+        out.push(p);
+      }
     }
   };
   walk(memoryDir);
@@ -304,8 +344,9 @@ function normForDedup(s: any): string {
 }
 
 /** 扫全库并做跨文件去重，返回 { propositions, profiles, stats } */
-export function buildL2a(memoryDir: string) {
-  const files = collectMdFiles(memoryDir);
+export function buildL2a(memoryDir: string, snapshots?: {file:string;raw:string}[]) {
+  const files = snapshots ? snapshots.map(s=>s.file) : collectMdFiles(memoryDir);
+  const byFile = snapshots ? new Map(snapshots.map(s=>[s.file,s.raw])) : undefined;
   const props: any[] = [];
   const profiles: any[] = [];
   const stats: any = { files: files.length, withSections: 0, props: 0, profiles: 0,
@@ -315,8 +356,7 @@ export function buildL2a(memoryDir: string) {
   const qqs = new Set<string>();
 
   for (const f of files) {
-    let r: any;
-    try { r = parseFile(f); } catch { continue; }
+    const r: any = byFile ? parseFile(f,memoryDir,byFile.get(f)) : parseFile(f,memoryDir);
     if (r.stats.sections.length) stats.withSections += 1;
     for (const p of r.propositions) {
       const key = normForDedup(p.text);

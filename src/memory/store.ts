@@ -10,7 +10,9 @@
  * 纯 ESM TypeScript、零依赖，Node 24 类型剥离直接可跑。
  */
 import { readFileSync, appendFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { transactEntries, readEntriesSnapshot, revisionOf, TxnError, type EntryLike } from './txn.ts';
+import { dirname, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { computeGua, shouldMerge, jaccard } from './gua.ts';
 import { scrubSensitive } from './sanitize.ts';
 import { selfLabel, currentIdentity } from '../identity.ts';
@@ -41,13 +43,30 @@ export type Entry = {
     line: number;
     speaker: string;
     chat: string;
+    contentRevision?: string;
     archivedPath?: string;
     source?: string;
     ref?: string;
+    senderId?: string;
+    senderName?: string;
+    evidenceKind?: 'raw-message' | 'authored-note' | 'derived-summary' | 'unknown';
+    speakerStatus?: 'known' | 'reported' | 'unknown';
+    timeStatus?: 'recorded' | 'section-start' | 'document-date' | 'unknown';
+    author?: string;
+    speakerOriginal?: string;
+    /** 未经命题过滤/评价截断的原句；不得用改写命题冒充逐字引文。 */
+    originalText?: string;
+    originalTextRedacted?: boolean;
   };
   dupOf?: string | null;
   invalid?: boolean;
   hidden?: boolean;
+  /**
+   * 冷热标记（P0-A，2026-11-10）：`false` = 已下沉，不建召回索引（world.ts 的
+   * `hot !== false` 口径）；`true` / `undefined` = 在热库。
+   * 巩固每夜双向写：进池集合写 `undefined`（清掉历史 `true`），出池写 `false`。
+   */
+  hot?: boolean;
   vec?: number[] | null;
   ownerId?: string;
   batch?: string;
@@ -75,6 +94,25 @@ export type Entry = {
   mergedFrom?: string[];
 };
 
+export function isRecallableEntry(entry: Entry): boolean {
+  return !!entry.id && typeof entry.text === 'string' && !!entry.text.trim()
+    && !entry.invalid && !entry.hidden && !entry.dupOf && !entry.mergedInto;
+}
+
+/** Resolve duplicate IDs before inspecting visibility. A conflicting copy
+ * must not revive an older row, including one with a different source. */
+export function uniqueRecallEntries(entries: Iterable<Entry>): Entry[] {
+  const first = new Map<string, Entry>();
+  const conflicts = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.id) continue;
+    const prior = first.get(entry.id);
+    if (!prior) first.set(entry.id, entry);
+    else if (!isDeepStrictEqual(prior, entry)) conflicts.add(entry.id);
+  }
+  return [...first.values()].filter(entry => !conflicts.has(entry.id) && isRecallableEntry(entry));
+}
+
 /** 数字 level 归一化：10→core、3→important、其它→normal（W_LEVEL 口径）。 */
 export function normalizeLevel(level: EntryLevel | number | undefined): EntryLevel {
   if (level === 'core' || level === 'important' || level === 'normal') return level;
@@ -101,21 +139,13 @@ export function surpriseOf(text: string, existing: Entry[]): number {
   return Math.max(0, 1 - maxSim);
 }
 
+const observedSnapshots = new WeakMap<Entry[], { file: string; revision: string }>();
+const storePath = (file: string): string => process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file);
+
 export function loadEntries(file: string): Entry[] {
-  if (!existsSync(file)) return [];
-  const out: Entry[] = [];
-  const raw = readFileSync(file, 'utf8');
-  for (const line of raw.split('\n')) {
-    const s = line.trim();
-    if (!s) continue;
-    try {
-      const e = JSON.parse(s) as Entry;
-      e.level = normalizeLevel(e.level);
-      out.push(e);
-    } catch {
-      // 坏行跳过，不影响整库（日志由调用方决定是否记）
-    }
-  }
+  const snapshot = readEntriesSnapshot<Entry>(file);
+  const out = snapshot.entries.filter((e) => e && typeof e === 'object' && !Array.isArray(e)).map((e) => ({ ...e, level: normalizeLevel(e.level) }));
+  observedSnapshots.set(out, { file: storePath(file), revision: snapshot.revision });
   return out;
 }
 
@@ -225,65 +255,61 @@ export function packAnchored(entries: Entry[]): Entry[] {
 }
 
 export function appendEntries(file: string, incoming: Entry[], opts?: { ownerId?: string; batch?: string }): { added: number; merged: number; entries: Entry[]; scrubbed: number } {
-  ensureDir(file);
-  const existing = loadEntries(file);
-  const added: Entry[] = [];
-  let merged = 0;
-  let scrubbed = 0;
+  const result = transactEntries<Entry>(file, (snap) => {
+    const existing = snap.entries as Entry[];
+    const added: Entry[] = [];
+    let merged = 0;
+    let scrubbed = 0;
 
-  for (const raw of incoming) {
-    const e: Entry = { ...raw, level: normalizeLevel(raw.level) };
-    // 入库前脱敏（2026-10-29 6号，主人口径「只脱一定不该存的」）：
-    // 手机号 / 身份证 / 银行卡 / 密码 / token 一律打码；QQ 号、群号保持明文。
-    // 放在这里是因为它是**所有写入路径的唯一咽喉**（增量抽取、导入脚本都走它）。
-    if (typeof e.text === 'string' && e.text) {
-      const sc = scrubSensitive(e.text);
-      if (sc.hits > 0) {
-        e.text = sc.text;
-        scrubbed++;
+    for (const raw of incoming) {
+      const e: Entry = { ...raw, level: normalizeLevel(raw.level) };
+      if (typeof e.text === 'string' && e.text) {
+        const sc = scrubSensitive(e.text);
+        if (sc.hits > 0) {
+          e.text = sc.text;
+          scrubbed++;
+        }
       }
+      if (Array.isArray(e.vec) && e.vec.length === 0) delete (e as { vec?: unknown }).vec;
+      if (!e.tags) e.tags = [];
+      if (!e.hits) e.hits = 0;
+      if (!e.lastHitAt) e.lastHitAt = '';
+      if (e.valence === undefined) e.valence = 0;
+      e.weight = Number(e.weight) > 0 ? Number(e.weight) : baseWeight(opts?.ownerId, e.src?.speaker);
+      if (opts?.batch) e.batch = opts.batch;
+
+      if (existing.some((x) => x.id === e.id)) {
+        merged++;
+        continue;
+      }
+
+      const dup = existing.find((x) => !x.invalid && shouldMerge(e, x));
+      if (dup) {
+        e.dupOf = dup.id;
+        e.invalid = true;
+        merged++;
+      }
+
+      e.gua = computeGua({
+        valence: e.valence,
+        weight: e.weight,
+        lastHitAt: e.lastHitAt || null,
+        t: e.t,
+        region: e.region,
+        speakerId: e.src?.speaker ?? null,
+        text: e.text,
+        ownerId: opts?.ownerId,
+      });
+      added.push(e);
     }
-    // 向量存 sidecar（vectors.jsonl）；条目里留个空 `vec: []` 会让人误以为没算（2026-11-03 主人当场误读），写库时直接去掉
-    if (Array.isArray(e.vec) && e.vec.length === 0) delete (e as { vec?: unknown }).vec;
-    if (!e.tags) e.tags = [];
-    if (!e.hits) e.hits = 0;
-    if (!e.lastHitAt) e.lastHitAt = '';
-    if (e.valence === undefined) e.valence = 0;
-    e.weight = Number(e.weight) > 0 ? Number(e.weight) : baseWeight(opts?.ownerId, e.src?.speaker);
-    if (opts?.batch) e.batch = opts.batch;
 
-    // 同 id 直接跳过：2026-10-28 实测发现库里 829 个 id 重复（2372 行只有 1543 个不同 id），
-    // 原因是增量抽取重扫同一条 md 行 / 两条归档路径撞 id —— 靠文本相似度去重兜不住 flash。
-    if (existing.some((x) => x.id === e.id)) {
-      merged++;
-      continue;
-    }
-
-    // 去重（flash 豁免、且逻辑在 gua.ts 的 shouldMerge 里）
-    const dup = existing.find((x) => !x.invalid && shouldMerge(e, x));
-    if (dup) {
-      e.dupOf = dup.id;
-      e.invalid = true;
-      merged++;
-    }
-
-    e.gua = computeGua({
-      valence: e.valence,
-      weight: e.weight,
-      lastHitAt: e.lastHitAt || null,
-      t: e.t,
-      region: e.region,
-      speakerId: e.src?.speaker ?? null,
-      text: e.text,
-      ownerId: opts?.ownerId,
-    });
-    added.push(e);
-  }
-
-  if (added.length) {
-    appendFileSync(file, added.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
-  }
-  return { added: added.length, merged, entries: existing.concat(added), scrubbed };
+    const base = snap.rawBytes.length && snap.rawBytes.at(-1) !== 10
+      ? Buffer.concat([snap.rawBytes, Buffer.from('\n')]) : snap.rawBytes;
+    const raw = added.length ? Buffer.concat([base, Buffer.from(added.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')]) : base;
+    return { raw, entries: existing.concat(added), value: { added: added.length, merged, scrubbed } };
+  });
+  const v = (result.value ?? {}) as { added: number; merged: number; scrubbed: number };
+  return { added: v.added ?? 0, merged: v.merged ?? 0, entries: result.entries, scrubbed: v.scrubbed ?? 0 };
 }
 
 /**
@@ -292,9 +318,31 @@ export function appendEntries(file: string, incoming: Entry[], opts?: { ownerId?
  * 2026-10-29 W10：改用 writeTextAtomic。原来是裸 writeFileSync，
  * 一次断电就能把 1733 条唯一真相源清空（37 号报告 §3.1）。
  */
-export function saveEntries(file: string, entries: Entry[]): void {
-  ensureDir(file);
-  writeTextAtomic(file, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+export function saveEntries(file: string, entries: Entry[], opts?: { expectRevision?: string }): void {
+  const observed = observedSnapshots.get(entries);
+  const explicit = opts?.expectRevision;
+  if (explicit === undefined && observed && observed.file !== storePath(file)) {
+    throw new TxnError('BAD_SNAPSHOT', '快照来自另一文件；替换须提供目标的当前修订', { file });
+  }
+  const expected = explicit ?? observed?.revision;
+  const result = transactEntries<Entry>(file, (snapshot) => {
+    if (expected === undefined && snapshot.bytes !== 0) {
+      throw new TxnError('BAD_SNAPSHOT', '整库替换必须带读取时修订；禁止无版本覆盖既有数据', { file });
+    }
+    return { entries };
+  }, { expectRevision: expected });
+  observedSnapshots.set(entries, { file: storePath(file), revision: result.revision });
+}
+
+/** COO-DATA-001：给外部维护/缓存用的只读快照与修订。 */
+export function readEntriesWithRevision(file: string): { entries: Entry[]; revision: string; raw: string; badLines: string[] } {
+  const s = readEntriesSnapshot<Entry>(file);
+  observedSnapshots.set(s.entries, { file: storePath(file), revision: s.revision });
+  return { entries: s.entries as Entry[], revision: s.revision, raw: s.raw, badLines: s.badLines };
+}
+
+export function entriesRevision(file: string): string {
+  return revisionOf(file);
 }
 
 /** 简单统计，给面板/日志用。 */

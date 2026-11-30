@@ -10,9 +10,9 @@
  *
  * 幂等：id = sha1(ts|kind|text) 前 16 位；同一事件重复扫不会写两遍。
  */
-import { existsSync, readFileSync, appendFileSync, mkdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { readEntriesSnapshot, transactEntries, TxnError, type Snapshot } from './txn.ts';
 
 export type ExperienceKind = 'action' | 'touch' | 'watch' | 'game' | 'seen' | 'other';
 
@@ -33,48 +33,108 @@ export function experienceFile(memDir: string): string {
   return join(memDir, 'experience.jsonl');
 }
 
-let cache: { file: string; mtimeMs: number; rows: ExperienceRecord[] } | null = null;
+let cache: { file: string; revision: string; rows: ExperienceRecord[] } | null = null;
+type StoredExperience = ExperienceRecord & Record<string, unknown>;
+
+function isExperience(value: unknown): value is StoredExperience {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as Record<string, unknown>;
+  return typeof r.id === 'string' && !!r.id && typeof r.ts === 'string' && Number.isFinite(Date.parse(r.ts))
+    && typeof r.text === 'string' && !!r.text.trim() && typeof r.kind === 'string' && !!r.kind
+    && typeof r.source === 'string';
+}
 
 export function loadExperiences(memDir: string): ExperienceRecord[] {
   const file = experienceFile(memDir);
-  if (!existsSync(file)) return [];
-  try {
-    const mtimeMs = Number(statSync(file).mtimeMs) || 0;
-    if (cache && cache.file === file && cache.mtimeMs === mtimeMs) return cache.rows;
-    const rows: ExperienceRecord[] = [];
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const s = line.trim();
-      if (!s) continue;
-      try {
-        const r = JSON.parse(s) as ExperienceRecord;
-        if (r && r.ts && r.text) rows.push(r);
-      } catch {
-        /* 坏行跳过 */
-      }
-    }
-    cache = { file, mtimeMs, rows };
-    return rows;
-  } catch {
-    return [];
+  const snapshot = readEntriesSnapshot(file);
+  if (!cache || cache.file !== file || cache.revision !== snapshot.revision) {
+    cache = { file, revision: snapshot.revision, rows: snapshot.entries.filter(isExperience) };
   }
+  // A caller may annotate a returned row; that must not modify the cached source.
+  return cache.rows.map((row) => ({ ...row }));
+}
+
+/** Pure byte-preserving append plan shared by individual and file-set writers. */
+export function planExperienceAppend(snapshot: Snapshot, recs: Array<Omit<ExperienceRecord, 'id'>>) {
+  const known = new Set(snapshot.entries.filter(isExperience).map((r) => r.id));
+  const added: StoredExperience[] = [];
+  for (const input of recs) {
+    const { ts, kind, source, text, ref } = input;
+    const record = { id: experienceId(ts, kind, text), ts, kind, source, text, ref };
+    if (!isExperience(record)) throw Error('INVALID_EXPERIENCE');
+    if (known.has(record.id)) continue;
+    known.add(record.id); added.push(record);
+  }
+  const base = snapshot.rawBytes;
+  const separator = base.length && base.at(-1) !== 10 && added.length ? Buffer.from('\n') : Buffer.alloc(0);
+  const suffix = added.length ? Buffer.from(added.map((r) => JSON.stringify(r)).join('\n') + '\n') : Buffer.alloc(0);
+  return { raw: Buffer.concat([base, separator, suffix]), value: added.length };
 }
 
 /** 追加（自动补 id、跳过已存在），返回真正写入条数。 */
 export function appendExperiences(memDir: string, recs: Array<Omit<ExperienceRecord, 'id'>>): number {
-  const file = experienceFile(memDir);
-  const known = new Set(loadExperiences(memDir).map((r) => r.id));
-  const out: string[] = [];
-  for (const r of recs) {
-    const id = experienceId(r.ts, r.kind, r.text);
-    if (known.has(id)) continue;
-    known.add(id);
-    out.push(JSON.stringify({ id, ts: r.ts, kind: r.kind, source: r.source, text: r.text, ref: r.ref } satisfies ExperienceRecord));
-  }
-  if (!out.length) return 0;
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, out.join('\n') + '\n', 'utf8');
+  if (!recs.length) return 0;
+  const inputs = recs.map(({ ts, kind, source, text, ref }) => ({ ts, kind, source, text, ref }));
+  const result = transactEntries(experienceFile(memDir), snapshot => planExperienceAppend(snapshot, inputs));
   cache = null;
-  return out.length;
+  return Number(result.value);
+}
+
+function* byteLines(raw: Buffer): Generator<{ line: number; offset: number; bytes: Buffer }> {
+  for (let start = 0, line = 1; start < raw.length; line++) {
+    const newline = raw.indexOf(10, start), end = newline < 0 ? raw.length : newline + 1;
+    yield { line, offset: start, bytes: raw.subarray(start, end) }; start = end;
+  }
+}
+const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+function parseRecord(bytes: Buffer): StoredExperience | null {
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) return null;
+  try { const value = JSON.parse(text); return isExperience(value) ? value : null; } catch { return null; }
+}
+
+/** Read-only diagnostics; never returns the private body in a bad-line report. */
+export function inspectExperiences(memDir: string) {
+  const snapshot = readEntriesSnapshot(experienceFile(memDir));
+  const badLines = [...byteLines(snapshot.rawBytes)].filter(({ bytes }) => bytes.toString('utf8').trim() && !parseRecord(bytes))
+    .map(({ line, offset, bytes }) => ({ line, offset, bytes: bytes.length, sha256: digest(bytes) }));
+  return { status: badLines.length ? 'DEGRADED' : 'PASS', revision: snapshot.revision, records: snapshot.entries.filter(isExperience).length, badLines };
+}
+
+function nulRecovery(raw: Buffer) {
+  const spans = [...byteLines(raw)], known = new Set(spans.map((s) => parseRecord(s.bytes)?.id).filter(Boolean));
+  const candidates: Array<{ line: number; offset: number; removedNuls: number; id: string; originalSha256: string; restoredSha256: string }> = [];
+  const output: Buffer[] = []; let rejected = 0;
+  for (const span of spans) {
+    let nuls = 0; while (span.bytes[nuls] === 0) nuls++;
+    if (!nuls) { output.push(span.bytes); continue; }
+    const restored = span.bytes.subarray(nuls), row = parseRecord(restored);
+    if (!row || row.id !== experienceId(row.ts, row.kind, row.text) || known.has(row.id)) {
+      rejected++; output.push(span.bytes); continue;
+    }
+    known.add(row.id); output.push(restored);
+    candidates.push({ line: span.line, offset: span.offset, removedNuls: nuls, id: row.id, originalSha256: digest(span.bytes), restoredSha256: digest(restored) });
+  }
+  return { candidates, recoverable: candidates.length, rejected, raw: Buffer.concat(output) };
+}
+
+/** Offline repair primitive, not a model tool. Default is a read-only preview.
+ * Applying requires the exact inspected content revision. Keep the receipt and
+ * migration snapshot before any production use; this is not a recovery journal. */
+export function repairLeadingNulExperiences(memDir: string, opts: { apply?: boolean; expectRevision?: string } = {}) {
+  const file = experienceFile(memDir);
+  if (!opts.apply) {
+    const snapshot = readEntriesSnapshot(file), { raw: _raw, ...report } = nulRecovery(snapshot.rawBytes);
+    return { ...report, revision: snapshot.revision, repaired: 0 };
+  }
+  if (typeof opts.expectRevision !== 'string' || !opts.expectRevision) throw new TxnError('BAD_SNAPSHOT', '修复必须携带预检的内容修订', { file });
+  const result = transactEntries(file, (snapshot) => {
+    const { raw, ...report } = nulRecovery(snapshot.rawBytes);
+    return { raw, value: { ...report, beforeRevision: snapshot.revision } };
+  }, { expectRevision: opts.expectRevision });
+  cache = null;
+  const report = result.value as Omit<ReturnType<typeof nulRecovery>, 'raw'> & { beforeRevision: string };
+  return { ...report, revision: result.revision, repaired: report.recoverable };
 }
 
 function dayOf(ts: string): string {
