@@ -9,7 +9,7 @@
  *
  * 纯 ESM TypeScript、零依赖，Node 24 类型剥离直接可跑。
  */
-import { readFileSync, appendFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
+import { readFileSync, appendFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, copyFileSync } from 'node:fs';
 import { transactEntries, readEntriesSnapshot, revisionOf, TxnError, type EntryLike } from './txn.ts';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -142,8 +142,39 @@ export function surpriseOf(text: string, existing: Entry[]): number {
 const observedSnapshots = new WeakMap<Entry[], { file: string; revision: string }>();
 const storePath = (file: string): string => process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file);
 
+/**
+ * 故障现场保留（v0.4.1）：遇到损坏的 entries.jsonl 时，先另存一份 .corrupt-<ts> 保留现场，
+ * 避免直接覆盖或进程崩溃导致全库无法排查。
+ */
+export function quarantineCorruptFile(file: string): string | null {
+  if (!existsSync(file)) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const dest = `${file}.corrupt-${stamp}`;
+  try {
+    copyFileSync(file, dest);
+    return dest;
+  } catch {
+    return null;
+  }
+}
+
+const quarantinedRevisions = new Set<string>();
+
 export function loadEntries(file: string): Entry[] {
-  const snapshot = readEntriesSnapshot<Entry>(file);
+  let snapshot: ReturnType<typeof readEntriesSnapshot<Entry>>;
+  try {
+    snapshot = readEntriesSnapshot<Entry>(file);
+  } catch (err) {
+    quarantineCorruptFile(file);
+    throw err;
+  }
+  if (Array.isArray(snapshot.badLines) && snapshot.badLines.length > 0) {
+    const key = storePath(file) + "::" + snapshot.revision;
+    if (!quarantinedRevisions.has(key)) {
+      quarantinedRevisions.add(key);
+      quarantineCorruptFile(file);
+    }
+  }
   const out = snapshot.entries.filter((e) => e && typeof e === 'object' && !Array.isArray(e)).map((e) => ({ ...e, level: normalizeLevel(e.level) }));
   observedSnapshots.set(out, { file: storePath(file), revision: snapshot.revision });
   return out;
@@ -167,11 +198,18 @@ function ensureDir(file: string): void {
 export function writeTextAtomic(file: string, text: string): void {
   ensureDir(file);
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  let fd: number | null = null;
   try {
-    writeFileSync(tmp, text, 'utf8');
+    fd = openSync(tmp, 'w');
+    writeSync(fd, text, 0, 'utf8');
+    try { fsyncSync(fd); } catch { /* 虚拟文件系统不支持 fsync 时降级放行 */ }
+    closeSync(fd);
+    fd = null;
     renameSync(tmp, file);
   } catch (err) {
-    // 失败时清掉临时文件（清不掉也不影响主流程，只是留个垃圾文件）
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
     try {
       if (existsSync(tmp)) unlinkSync(tmp);
     } catch {

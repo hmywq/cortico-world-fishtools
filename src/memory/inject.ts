@@ -151,6 +151,37 @@ export function formatMemoryBlockRich(hits: Hit[], opts: RichOpts = {}): string 
   return lines.join('\n');
 }
 
+export type InjectBudgetReport = {
+  text: string;
+  chars: number;
+  tokens: number;
+  kept: number;
+  dropped: number;
+  maxChars: number;
+};
+
+/**
+ * 带显式预算统计的富文本注入（v0.4.1）：返回渲染正文以及字符数、估算 Token、保留/截断条数，
+ * 供面板与调试诊断直接展示；不改变 `formatMemoryBlockRich` 的任何既有输出。
+ */
+export function formatMemoryBlockRichWithBudget(hits: Hit[], opts: RichOpts = {}): InjectBudgetReport {
+  const maxChars = opts.maxChars ?? 1200;
+  const text = formatMemoryBlockRich(hits, opts);
+  if (!text || !hits || hits.length === 0) {
+    return { text: '', chars: 0, tokens: 0, kept: 0, dropped: 0, maxChars };
+  }
+  const kept = (text.match(/^\d+\) /gm) || []).length;
+  const dropped = Math.max(0, hits.length - kept);
+  return {
+    text,
+    chars: text.length,
+    tokens: estimateTokens(text),
+    kept,
+    dropped,
+    maxChars,
+  };
+}
+
 export function formatMemoryBlock(hits: Hit[], opts?: { maxChars?: number; expand?: number }): string {
   if (!hits || hits.length === 0) return '';
   const maxChars = opts?.maxChars ?? 900;

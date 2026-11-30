@@ -15,7 +15,7 @@ import type { Server } from 'node:http';
 import { startStarServer } from './server.ts';
 import type { Language } from 'cortico/core/language.ts';
 import type { EventEnvelope, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
-import { FISHTOOLS_ID, fishtoolsConfigGroups, nativeFishtoolsConfigGroups, readNativeFishtoolsSettings, type FishToolsConfigSection } from './config.ts';
+import { FISHTOOLS_ID, fishtoolsConfigGroups, nativeFishtoolsConfigGroups, readNativeFishtoolsSettings, resolveEnabledModules, type FishToolsConfigSection } from './config.ts';
 import { FISHBRAIN_CANDIDATE } from './candidate-status.ts';
 import { EventFoldGate, normalizeFoldConfig } from './fold.ts';
 import { NightWatch, normalizeWatchConfig } from './watch.ts';
@@ -5281,9 +5281,10 @@ export class FishToolsWorld implements World {
 
   tools(): ToolDef[] {
     const cfg = this.opts.cfg;
+    const mods = resolveEnabledModules(cfg);
     const list: ToolDef[] = [];
 
-    if (cfg.enabled !== false && cfg.sticker?.enabled !== false) {
+    if (cfg.enabled !== false && mods.sticker && cfg.sticker?.enabled !== false) {
       list.push({
         name: 'fish_sticker',
         description: '表情：candidates 查看真实候选；select 明确选择文件；stats 看库存；tag 改标注；view 看图；keep 收图 | 不自动选图；选择后用 qq_send 发送',
@@ -5476,7 +5477,7 @@ export class FishToolsWorld implements World {
       });
     }
 
-    if (cfg.enabled !== false && cfg.sticker?.enabled !== false) {
+    if (cfg.enabled !== false && mods.sticker && cfg.sticker?.enabled !== false) {
       list.push({
         name: 'fish_sticker_view',
         description: '看图：list 待标注；next 下一张；view 指定 | 超 viewMaxMB 只给文件名和体积；标完用 fish_sticker 的 tag',
@@ -6384,7 +6385,7 @@ export class FishToolsWorld implements World {
       });
     }
 
-    if (cfg.enabled !== false) {
+    if (cfg.enabled !== false && mods.want) {
       list.push({
         name: 'fish_want',
         description: '意愿：want=想做什么+强度；goal=要做什么+缺口 | 缺谁、缺强度就问，别猜',
@@ -6476,7 +6477,7 @@ export class FishToolsWorld implements World {
       });
     }
 
-    if (cfg.enabled !== false && cfg.memory?.recall?.enabled !== false) {
+    if (cfg.enabled !== false && mods.shihai && cfg.memory?.recall?.enabled !== false) {
       list.push({
         name: 'fish_shihai',
         description: '识海运维：mood 补情绪；guard 写点前体检；link 指针对齐；mend 孤点建议；draft 挖草稿；seen 见闻；experience 查经历；affinity 交情分 | mend/draft/guard 只读，不写任何东西',
@@ -6746,7 +6747,7 @@ ${formatExperiences(rows)}`;
       });
     }
 
-    if (cfg.enabled !== false) {
+    if (cfg.enabled !== false && mods.life) {
       const tcfg = { ...TOGETHER_DEFAULTS, ...(cfg.together ?? {}) };
       list.push({
         name: 'fish_life',
@@ -10958,10 +10959,15 @@ __b = hits.slice();
 
   envPromptVars(): Record<string, string> {
     const refs = this.envPromptRefs();
+    const mods = resolveEnabledModules(this.opts.cfg);
     const out: Record<string, string> = {};
     for (const [name, build] of this.envVarBuilders()) {
       // 模板没引用 → 连算都不算（这是 2026-11-06 P0：剥离未被引用前缀块的副作用）
       if (!refs || !refs.has(name)) continue;
+      if (this.isModuleVarDisabled(name, mods)) {
+        out[name] = '';
+        continue;
+      }
       if (this.integratedMemory() && this.integratedDynamicPrefix(name)) {
         out[name] = '';
         continue;
@@ -10973,6 +10979,14 @@ __b = hits.slice();
       }
     }
     return out;
+  }
+
+  private isModuleVarDisabled(name: string, mods: ReturnType<typeof resolveEnabledModules>): boolean {
+    if (!mods.sticker && (name === 'fishtools.sticker' || name === 'fishtools.stickerToday')) return true;
+    if (!mods.want && name === 'fishtools.intents') return true;
+    if (!mods.life && (name === 'fishtools.life' || name === 'fishtools.together' || name === 'fishtools.mood')) return true;
+    if (!mods.shihai && name === 'fishtools.affinity') return true;
+    return false;
   }
 
   /** 诊断用：把所有块都算出来（面板「摊开前缀」要能看见休眠块的真实内容）。 */

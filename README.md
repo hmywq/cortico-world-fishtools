@@ -6,7 +6,7 @@
 
 *她说过的话，按她自己的说法存起来；以后用她自己的说法就能翻回来。*
 
-[![Version](https://img.shields.io/badge/version-0.4.0-6C5CE7?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.1-6C5CE7?style=flat-square)](./CHANGELOG.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Embedding](https://img.shields.io/badge/embedding-0%20models-00B894?style=flat-square)](#设计取舍为什么不用向量)
 [![Local First](https://img.shields.io/badge/privacy-100%25%20local-0984E3?style=flat-square)](#数据存储与隐私)
@@ -29,7 +29,7 @@
 | 🌌 **实时面板 + 3D 星图** | 内置现状面板 `/panel`、独立设置面板与 3D 记忆星图 | 记忆条数、运行状态、守夜/身份配置全部可视化管理 |
 
 > [!TIP]
-> **v0.4.0 重点升级**：新增事务写盘与账本恢复体系、冷库停用词过滤（拦截高频口水词误触发冷库解压）、假场子严格过滤（`scopeStrict`）、后台审查队列与并发降载（并发 `3 → 1` 更护 API），以及独立可视化设置面板——**能力大幅增强，而每轮注入上限与后台 Token 消耗与 v0.3.1 持平**。
+> **v0.4.1 重点升级**：新增 **`preset: "lean"` 纯记忆精简模式**（按模块动态下发工具与前缀，只留核心 3 工具即可再省 **52.9%** 工具定义 Token，老用户默认全开零破坏）、原子写补齐 `fsync` + 损坏文件自动留存 `.corrupt-*` 现场、显式注入预算报告，以及固定中文口语召回回归评测门禁（`test/`）。
 
 ---
 

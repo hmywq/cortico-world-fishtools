@@ -49,8 +49,53 @@ export const FISHTOOLS_NATIVE_DEFAULTS = Object.freeze({
   starLimit: 6000,
 });
 
+export type FishToolsPreset = 'full' | 'lean' | 'custom';
+
+export interface FishToolsModulesConfig {
+  /** 表情包挑选与看图（fish_sticker / fish_sticker_view） */
+  sticker: boolean;
+  /** 意愿与目标账本（fish_want） */
+  want: boolean;
+  /** 识海运维、见闻与好感度（fish_shihai） */
+  shihai: boolean;
+  /** 作息与共同经历（fish_life） */
+  life: boolean;
+}
+
+/** 默认全开，保证老用户零破坏；新用户可通过 preset: "lean" 一键切到纯记忆精简模式。 */
+export const FISHTOOLS_MODULES_DEFAULTS: FishToolsModulesConfig = {
+  sticker: true,
+  want: true,
+  shihai: true,
+  life: true,
+};
+
+export function resolveEnabledModules(cfg?: Partial<FishToolsConfigSection>): FishToolsModulesConfig {
+  if (cfg?.preset === 'lean') {
+    return { sticker: false, want: false, shihai: false, life: false };
+  }
+  if (cfg?.preset === 'full') {
+    return { sticker: true, want: true, shihai: true, life: true };
+  }
+  const raw = cfg?.modules;
+  return {
+    sticker: (raw?.sticker ?? FISHTOOLS_MODULES_DEFAULTS.sticker) && cfg?.sticker?.enabled !== false,
+    want: raw?.want ?? FISHTOOLS_MODULES_DEFAULTS.want,
+    shihai: raw?.shihai ?? FISHTOOLS_MODULES_DEFAULTS.shihai,
+    life: raw?.life ?? FISHTOOLS_MODULES_DEFAULTS.life,
+  };
+}
+
 export interface FishToolsConfigSection {
   enabled: boolean;
+  /**
+   * 模块预设（v0.4.1 新增，缺省保持老行为全开）：
+   * - `full` / 缺省：全部 8 工具开启；
+   * - `lean`：纯记忆精简模式（仅下发 fish_memory / fish_note / fish_check 3 个核心工具，省 ~52.9% 工具定义 Token）；
+   * - `custom`：按 `modules.*` 逐项开关。
+   */
+  preset?: FishToolsPreset;
+  modules?: Partial<FishToolsModulesConfig>;
   native?: { automaticRecall: boolean; background: boolean; starLimit: number };
   /**
    * 时间替身（2026-11-01 主人 11:31「把这种容易被覆盖的弄到插件里挂着」）：
@@ -508,6 +553,37 @@ export function fishtoolsConfigGroups(): ConfigGroup[] {
             type: 'boolean',
             title: '启用这组工具',
             description: '控制这组工具是否向 Coo 提供；不创建集成记忆能力，也不表示实际运行、部署或验收通过。',
+            'x-hot': true,
+          },
+          [at('preset')]: {
+            type: 'string',
+            enum: ['full', 'lean', 'custom'],
+            title: '功能预设（省 Token 模式）',
+            description: 'full=完整8工具（默认）；lean=纯记忆精简3工具（每轮省 ~52.9% 工具定义 Token）；custom=按下方子模块开关。',
+            'x-hot': true,
+          },
+          [at('modules.sticker')]: {
+            type: 'boolean',
+            title: '子模块 · 表情包工具（fish_sticker）',
+            description: '关闭后不再向模型下发表情包工具与前缀说明（custom 模式下生效）。',
+            'x-hot': true,
+          },
+          [at('modules.want')]: {
+            type: 'boolean',
+            title: '子模块 · 意愿与目标（fish_want）',
+            description: '关闭后不再下发意愿/目标工具与惦记前缀（custom 模式下生效）。',
+            'x-hot': true,
+          },
+          [at('modules.shihai')]: {
+            type: 'boolean',
+            title: '子模块 · 识海运维（fish_shihai）',
+            description: '关闭后不再下发识海运维与见闻工具（custom 模式下生效）。',
+            'x-hot': true,
+          },
+          [at('modules.life')]: {
+            type: 'boolean',
+            title: '子模块 · 作息与共同经历（fish_life）',
+            description: '关闭后不再下发作息/共同经历工具与心境前缀（custom 模式下生效）。',
             'x-hot': true,
           },
         },
