@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1A1640"/>
+      <stop offset="55%" stop-color="#2D2266"/>
+      <stop offset="100%" stop-color="#5B3A9E"/>
+    </linearGradient>
+    <linearGradient id="fish" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7EE8FA"/>
+      <stop offset="55%" stop-color="#A18CD1"/>
+      <stop offset="100%" stop-color="#FBC2EB"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFE29F"/>
+      <stop offset="100%" stop-color="#FFA99F"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded cosmic badge -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="none" stroke="#9B8CFF" stroke-opacity="0.35" stroke-width="2"/>
+  <!-- Orbit rings (memory star map) -->
+  <ellipse cx="64" cy="64" rx="46" ry="26" transform="rotate(-22 64 64)" fill="none" stroke="#B7A8FF" stroke-opacity="0.28" stroke-width="1.6" stroke-dasharray="4 4"/>
+  <ellipse cx="64" cy="64" rx="42" ry="22" transform="rotate(24 64 64)" fill="none" stroke="#7EE8FA" stroke-opacity="0.22" stroke-width="1.4"/>
+  <!-- Stylized fish / memory anchor -->
+  <path d="M28 66 C38 42, 68 38, 86 58 C92 52, 99 48, 105 49 C101 58, 101 70, 105 79 C99 80, 92 76, 86 70 C68 90, 38 86, 28 66 Z" fill="url(#fish)"/>
+  <!-- Inner neural constellation lines -->
+  <g stroke="#1E1848" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round">
+    <line x1="46" y1="62" x2="60" y2="55"/>
+    <line x1="60" y1="55" x2="73" y2="63"/>
+    <line x1="46" y1="62" x2="61" y2="71"/>
+    <line x1="61" y1="71" x2="73" y2="63"/>
+  </g>
+  <!-- Neural nodes -->
+  <circle cx="46" cy="62" r="3" fill="#FFFDF5"/>
+  <circle cx="60" cy="55" r="2.6" fill="#FFE29F"/>
+  <circle cx="61" cy="71" r="2.4" fill="#7EE8FA"/>
+  <circle cx="73" cy="63" r="2.8" fill="#FFFDF5"/>
+  <!-- Cute fish eye -->
+  <circle cx="40" cy="61" r="3.4" fill="#1A1640"/>
+  <circle cx="41.2" cy="59.8" r="1.2" fill="#FFFFFF"/>
+  <!-- Sparkle stars -->
+  <path d="M96 26 L98.2 31.8 L104 34 L98.2 36.2 L96 42 L93.8 36.2 L88 34 L93.8 31.8 Z" fill="url(#glow)"/>
+  <path d="M29 31 L30.3 34.7 L34 36 L30.3 37.3 L29 41 L27.7 37.3 L24 36 L27.7 34.7 Z" fill="#7EE8FA" opacity="0.9"/>
+  <circle cx="34" cy="94" r="2.2" fill="#FBC2EB" opacity="0.85"/>
+  <circle cx="92" cy="95" r="1.8" fill="#FFE29F" opacity="0.8"/>
+</svg>

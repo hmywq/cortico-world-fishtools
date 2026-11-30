@@ -1,0 +1,754 @@
+{
+  "tools": [
+    {
+      "name": "fish_sticker",
+      "description": "表情：candidates 查看真实候选；select 明确选择文件；stats 看库存；tag 改标注；view 看图；keep 收图 | 不自动选图；选择后用 qq_send 发送",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "candidates",
+              "select",
+              "stats",
+              "tag",
+              "view",
+              "keep"
+            ],
+            "description": "candidates=按情绪或场景展示可用候选，供你结合语境参考，不替你选图；select=由你明确选择文件，校验后返回发送标记；stats=看库存；tag=改标注；view=看某张；keep=收图入库"
+          },
+          "mood": {
+            "type": "string",
+            "description": "action=candidates 时的情绪/场景关键词，如 笑、无语、生气、委屈、惊、可爱、赞、骂、吐槽"
+          },
+          "purpose": {
+            "type": "string",
+            "description": "可选：action=select 时记录这次配图场景（如吐槽、逮梗、道晚安、被夸）"
+          },
+          "to": {
+            "type": "string",
+            "description": "会话地址（group:<群号> / private:<QQ号>），用于冷却判断；可省略"
+          },
+          "query": {
+            "type": "string",
+            "description": "action=stats 时按情绪/标签/名/用处关键词筛，如「嘲讽」「翻白眼」"
+          },
+          "file": {
+            "type": "string",
+            "description": "action=select 时填写当前表情索引中存在且磁盘文件可用的精确文件名；候选列表仅供选图参考，不作为来源校验；action=tag/view 的目标文件名；action=keep 时为图片库（qq_image）里的文件名或已在库里的表情文件名"
+          },
+          "emotion": {
+            "type": "string",
+            "description": "action=tag 时要改的情绪（笑/无语/可爱…）；action=keep 时顺手标情绪"
+          },
+          "usage": {
+            "type": "string",
+            "description": "action=tag 时要改的用处"
+          },
+          "tag": {
+            "type": "string",
+            "description": "action=tag 时要改的短标签"
+          },
+          "label": {
+            "type": "string",
+            "description": "action=tag 时要改的显示名；action=keep 时一句话描述"
+          },
+          "path": {
+            "type": "string",
+            "description": "action=keep 可选：本机图片绝对路径（必须在本机 Coo 数据目录下）"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "qq",
+        "sticker",
+        "write"
+      ],
+      "summary": "表情：candidates 查看真实候选；select 明确选择文件；stats 看库存；tag 改标注；view 看图"
+    },
+    {
+      "name": "fish_sticker_view",
+      "description": "看图：list 待标注；next 下一张；view 指定 | 超 viewMaxMB 只给文件名和体积；标完用 fish_sticker 的 tag",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "next",
+              "view"
+            ],
+            "description": "默认 list"
+          },
+          "file": {
+            "type": "string",
+            "description": "action=view 时要看的文件名（例如 sticker-xxxx.gif）"
+          },
+          "count": {
+            "type": "number",
+            "description": "action=list 时最多列几条，默认 20"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "read",
+        "sticker"
+      ],
+      "summary": "看图：list 待标注；next 下一张；view 指定 "
+    },
+    {
+      "name": "fish_memory",
+      "description": "记忆的查：query=按原话查出处（默认）；recall=合成一层回执；timeline=按天翻；origin=句柄取原句；meaning=给识海点追加想法；events=展开被折叠的事件；image=认图（给句柄 log:xxx.jpg／文件名，回答见过没见过）| 搜不到就直说没记到，别拿沾边的凑",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "query",
+              "recall",
+              "timeline",
+              "origin",
+              "meaning",
+              "events",
+              "image"
+            ],
+            "description": "query=查原话出处；recall=合成回执；timeline=按天翻；origin=取原句；meaning=追加想法；events=展开折叠事件；image=按句柄认图"
+          },
+          "query": {
+            "type": "string",
+            "description": "action=query/recall 时要查/回忆的那件事（自然语言，带人名/局号/关键词最容易对上）"
+          },
+          "to": {
+            "type": "string",
+            "description": "action=query/recall/origin 必填：把当前消息的会话标签原样抄进来（group:群号 / private:QQ号 / 桌宠）"
+          },
+          "detail": {
+            "type": "boolean",
+            "description": "action=query 要细说时置 true（展开到 5 条、每条带前后原文）；action=recall 要更长时置 true（预算 600→1200 字）"
+          },
+          "includeHidden": {
+            "type": "boolean",
+            "description": "action=query 翻历史用：把已下沉的老条目也算进来；只想按 id 看某条直接在 query 写 id=<条目id>"
+          },
+          "days": {
+            "type": "integer",
+            "description": "action=timeline 列最近几天（1~30，默认 7）"
+          },
+          "day": {
+            "type": "string",
+            "description": "action=timeline 细看某天：YYYY-MM-DD 或「今天/昨天/前天」；留空只列时间线"
+          },
+          "ref": {
+            "type": "string",
+            "description": "action=origin/meaning 目标识海点：#句柄，或 fish:e_xxx 指针，或 id"
+          },
+          "text": {
+            "type": "string",
+            "description": "action=meaning 追加的想法"
+          },
+          "source": {
+            "type": "string",
+            "description": "action=events 来源 World id（如 starpost），留空=不限来源"
+          },
+          "fromTs": {
+            "type": "string",
+            "description": "action=events 起始时间（ISO 8601）"
+          },
+          "toTs": {
+            "type": "string",
+            "description": "action=events 结束时间（ISO 8601）"
+          },
+          "keyword": {
+            "type": "string",
+            "description": "action=events 按关键词搜（不区分大小写）；给了就忽略时间区间"
+          },
+          "arg": {
+            "type": "string",
+            "description": "action=image 用：图片句柄（log:18d8…jpg）、文件名或绝对路径。回答「这张图我见过吗」"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "action=events 最多返回条数（默认 20，上限 100）"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "memory",
+        "read",
+        "write",
+        "events",
+        "fold"
+      ],
+      "summary": "记忆的查：query=按原话查出处（默认）；recall=合成一层回执；timeline=按天翻；origin=句柄取原"
+    },
+    {
+      "name": "fish_note",
+      "description": "记忆的记：remember=写识海（默认）；learn=记结论；annotate=批注；link=连点；alias=补别名；rules=规矩候选；flow=牵念头 | 原文不可改；写失败把原因说清，不重试到成功",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "remember",
+              "learn",
+              "annotate",
+              "link",
+              "alias",
+              "rules",
+              "flow"
+            ],
+            "description": "remember=写经历进识海；learn=记工作结论；annotate=打批注；link=连线；alias=补别名；rules=规矩收口；flow=顺连线牵念头"
+          },
+          "op": {
+            "type": "string",
+            "description": "子动作：learn=note/search/forget；annotate=find/write/list/search/tag；rules=list/adopt/drop；alias=add/list。默认：learn=search、annotate=find、rules=list、alias=add"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "qinli",
+              "laili",
+              "renshi",
+              "zhishi",
+              "renwu"
+            ],
+            "description": "action=remember：qinli=亲历；laili=来历设定；renshi=认识；zhishi=知识；renwu=人物"
+          },
+          "text": {
+            "type": "string",
+            "description": "action=remember 正文（写完不可改）/ action=learn 笔记内容 / action=annotate 批注正文（≤80 字）"
+          },
+          "gist": {
+            "type": "string",
+            "description": "action=remember：一句话摘要（≤36 字）"
+          },
+          "ask": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "action=remember：1~3 个「以后我可能怎么问这件事」的短说法（2~20 字），写记忆时必带；换说法查询靠它命中"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "action=remember：别人以后可能怎么问（1-8 个）"
+          },
+          "mood": {
+            "type": "string",
+            "description": "action=remember：情绪（安心/开心/心动/好奇/委屈/平静/焦虑/生气/难过/累）"
+          },
+          "feeling": {
+            "type": "string",
+            "description": "action=remember：当时的感受"
+          },
+          "thought": {
+            "type": "string",
+            "description": "action=remember：后来的想法"
+          },
+          "provenance": {
+            "type": "string",
+            "description": "action=remember：鱼脑指针 fish:e_xxx（先用 fish_shihai action=link 拿）"
+          },
+          "sourceEntryId": {
+            "type": "string",
+            "description": "action=remember 出处①：鱼脑原话条目 id（e_xxx），传了自动挂 provenance=fish:<id>"
+          },
+          "noSource": {
+            "type": "boolean",
+            "description": "action=remember 出处②：确实没原话，传 true 显式标「无出处」"
+          },
+          "learnKind": {
+            "type": "string",
+            "enum": [
+              "term",
+              "person",
+              "game",
+              "howto"
+            ],
+            "description": "action=learn 笔记类型：词/人/游戏/招式（op=note 用）"
+          },
+          "term": {
+            "type": "string",
+            "description": "action=learn 主题词（检索键，op=note 必填）"
+          },
+          "learnFrom": {
+            "type": "string",
+            "description": "action=learn 从哪学的（缺口 gap 或\"兴起\"）"
+          },
+          "q": {
+            "type": "string",
+            "description": "action=learn op=search 检索词；action=annotate op=find/search 要查的事/反查关键词"
+          },
+          "noteId": {
+            "type": "string",
+            "description": "action=learn op=forget 笔记 id"
+          },
+          "scope": {
+            "type": "string",
+            "description": "action=annotate op=find 时的会话范围（同 fish_memory 的 to，必填，不猜收件人）"
+          },
+          "entryId": {
+            "type": "string",
+            "description": "action=annotate op=write 的目标记忆 id / action=alias op=add 的鱼脑条目 id"
+          },
+          "annKind": {
+            "type": "string",
+            "enum": [
+              "雷点",
+              "犯错",
+              "偏好",
+              "人设",
+              "自检"
+            ],
+            "description": "action=annotate op=write 的批注类型（默认雷点）"
+          },
+          "tag": {
+            "type": "string",
+            "description": "action=annotate 批注类型/标签：雷点/犯错/偏好/人设（老写法「我犯过的错」归到「犯错」）"
+          },
+          "from": {
+            "type": "string",
+            "description": "action=link/flow 起点 #句柄 或 id（flow 留空则给心流入口建议）"
+          },
+          "to": {
+            "type": "string",
+            "description": "action=link 终点 #句柄 或 id"
+          },
+          "basis": {
+            "type": "string",
+            "description": "action=link 关系类型：event/similar/day/person/cause/clue/theme/place/emotion"
+          },
+          "alias": {
+            "type": "string",
+            "description": "action=alias op=add 别名，2~20 字，一句话一个说法（例：「会吼的剑」）"
+          },
+          "id": {
+            "type": "string",
+            "description": "action=rules op=adopt/drop 候选 id（从 op=list 结果抄）"
+          },
+          "note": {
+            "type": "string",
+            "description": "action=rules op=adopt 时可选：触发词（逗号分隔），如「语音,发语音」；不填只进常驻、不按词触发"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "memory",
+        "write",
+        "read",
+        "mind",
+        "learn",
+        "rule"
+      ],
+      "summary": "记忆的记：remember=写识海（默认）；learn=记结论；annotate=批注；link=连点；alias=补别"
+    },
+    {
+      "name": "fish_check",
+      "description": "发言前自查：check=鱼八股/事实/识海（默认）；health=体检；perceive=对话摘要；self=能力清单；now=时间；presence=主人键鼠空闲多久；watch=守夜攒下的事件 | 两次不过就别发这句",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "check",
+              "health",
+              "perceive",
+              "self",
+              "now",
+              "presence",
+              "watch"
+            ],
+            "description": "check=发言前风控（默认）；health=鱼脑体检；perceive=感知摘要；self=能力清单；now=时间；presence=主人多久没动键鼠；watch=守夜攒下的、你不在时接住的事件"
+          },
+          "op": {
+            "type": "string",
+            "description": "子动作：health=health/sample/audit（默认 health）；perceive=recent/save/list（默认 recent）"
+          },
+          "text": {
+            "type": "string",
+            "description": "action=check：准备发出去的那句话（原样贴，不要自己先改）；action=perceive op=save：概括好的 1~2 句话"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "tone",
+              "fact",
+              "shihai"
+            ],
+            "description": "action=check：tone（默认）= 鱼八股体检；fact = 事实核对；shihai = 识海说前核对"
+          },
+          "to": {
+            "type": "string",
+            "description": "action=check 且 mode=fact：在哪个场子说（区分亲历/听说）"
+          },
+          "all": {
+            "type": "boolean",
+            "description": "action=health：true = 连正常项也列出来"
+          },
+          "count": {
+            "type": "number",
+            "description": "action=health op=sample：抽多少条（默认 20）"
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "action=perceive op=save：回指原话指针（如 fish:e_xxx）"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "read",
+        "mind",
+        "perceive",
+        "time"
+      ],
+      "summary": "发言前自查：check=鱼八股/事实/识海（默认）；health=体检；perceive=对话摘要；self=能力清单；"
+    },
+    {
+      "name": "fish_want",
+      "description": "意愿：want=想做什么+强度；goal=要做什么+缺口 | 缺谁、缺强度就问，别猜",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "want",
+              "goal"
+            ],
+            "description": "want=动机账（默认）；goal=目标簿"
+          },
+          "op": {
+            "type": "string",
+            "description": "子动作：want=add/list/done/drop（默认 list）；goal=add/gap/mark/list（默认 list）"
+          },
+          "text": {
+            "type": "string",
+            "description": "想做什么（want op=add）/ 目标内容（goal op=add）/ 缺口内容（goal op=gap）"
+          },
+          "why": {
+            "type": "string",
+            "description": "为什么想（want op=add）"
+          },
+          "about": {
+            "type": "string",
+            "description": "关于谁/什么（want op=add 可选）"
+          },
+          "intensity": {
+            "type": "number",
+            "description": "强度 0~1，多想做（want op=add 默认 0.5）"
+          },
+          "dueAt": {
+            "type": "string",
+            "description": "到点时间 ISO（want op=add 可选）"
+          },
+          "id": {
+            "type": "string",
+            "description": "条目 id（want op=done/drop、goal op=gap/mark 用，先 op=list 拿）"
+          },
+          "outcome": {
+            "type": "string",
+            "description": "了结结果（want op=done）/ 完成结果（goal op=mark done）"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "skill",
+              "info",
+              "tool",
+              "people",
+              "other"
+            ],
+            "description": "缺口类型（goal op=gap）：技能/信息/工具/人/其它"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "doing",
+              "done",
+              "dropped"
+            ],
+            "description": "新状态（goal op=mark）"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "mind",
+        "motivation",
+        "goal"
+      ],
+      "summary": "意愿：want=想做什么+强度；goal=要做什么+缺口 "
+    },
+    {
+      "name": "fish_shihai",
+      "description": "识海运维：mood 补情绪；guard 写点前体检；link 指针对齐；mend 孤点建议；draft 挖草稿；seen 见闻；experience 查经历；affinity 交情分 | mend/draft/guard 只读，不写任何东西",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "mood",
+              "guard",
+              "link",
+              "mend",
+              "draft",
+              "seen",
+              "experience",
+              "affinity"
+            ],
+            "description": "分发到哪个功能（默认 mend）"
+          },
+          "op": {
+            "type": "string",
+            "description": "子动作：seen=write/list/search/stats/bypointer；link=link/scan/backfill；experience=search/stats；guard=scan（可选）"
+          },
+          "ref": {
+            "type": "string",
+            "description": "mood=要补的点(#句柄或 id)；seen=链接 / BV 号 / 帖子 id / 图片路径"
+          },
+          "mood": {
+            "type": "string",
+            "description": "action=mood 时要补的情绪，只能是：安心/开心/心动/好奇/委屈/平静/焦虑/生气/难过/累"
+          },
+          "reason": {
+            "type": "string",
+            "description": "action=mood 可选：为什么补（一句话，一起记下）"
+          },
+          "text": {
+            "type": "string",
+            "description": "action=guard：准备写进识海点的正文"
+          },
+          "provenance": {
+            "type": "string",
+            "description": "action=guard：准备写的 provenance（fish:e_xxx 纯字符串）"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "action=guard：准备写的别名（查重）"
+          },
+          "entryId": {
+            "type": "string",
+            "description": "action=link：鱼脑条目 id（从 fish_memory 结果拿）"
+          },
+          "point": {
+            "type": "string",
+            "description": "action=link 可选：识海点 #句柄 或 id，传了回填 fish:<id> 进 recollect"
+          },
+          "shihaiText": {
+            "type": "string",
+            "description": "action=link：识海点正文（可空，判同一件事）"
+          },
+          "note": {
+            "type": "string",
+            "description": "action=link 可选：你的说明，记在映射表"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "action=link op=scan/backfill：只统计不落盘"
+          },
+          "minScore": {
+            "type": "number",
+            "description": "link op=backfill 门槛（3-gram 重合数，默认5）；draft 门槛（默认0.5）"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "links",
+              "pointers"
+            ],
+            "description": "action=mend：links=孤点连线建议(默认)；pointers=缺指针补挂建议"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "draft=要几条草稿(1~20 默认6)；experience=最多返回几条(1~200 默认40)"
+          },
+          "source": {
+            "type": "string",
+            "description": "seen op=write/list 的来源：qq/starpost/bilibili/douyin/browser/terrarium/desktop"
+          },
+          "what": {
+            "type": "string",
+            "description": "seen op=write：一句话说看见了什么"
+          },
+          "mine": {
+            "type": "string",
+            "description": "seen op=write：你当下那句反应原话"
+          },
+          "pointer": {
+            "type": "string",
+            "description": "seen op=write 可选：识海指针 fish:<id>（先 fish_shihai action=link 拿）"
+          },
+          "day": {
+            "type": "string",
+            "description": "seen op=list / experience：只看某天 YYYY-MM-DD"
+          },
+          "q": {
+            "type": "string",
+            "description": "seen op=search / experience：关键词"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "action",
+              "touch",
+              "watch",
+              "game",
+              "seen"
+            ],
+            "description": "experience：类型（动作/被戳/看视频/牌局/见闻）"
+          },
+          "qq": {
+            "type": "string",
+            "description": "action=affinity：对方 QQ 号"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "memory",
+        "write",
+        "read",
+        "mind",
+        "affinity"
+      ],
+      "summary": "识海运维：mood 补情绪；guard 写点前体检；link 指针对齐；mend 孤点建议；draft 挖草稿；seen"
+    },
+    {
+      "name": "fish_life",
+      "description": "作息与共同经历：day_now/day_recall 看食时日账；life_now 看旧短期状态；life_set 改在做什么；life_event 记小事；together_recall 查话头；together_note 记事；together_thread 开话头；together_resolve 结话头 | who 必填对方 QQ 号，别人的不记",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "day_now",
+              "day_recall",
+              "life_now",
+              "life_set",
+              "life_event",
+              "together_recall",
+              "together_note",
+              "together_thread",
+              "together_resolve"
+            ],
+            "description": "分发到哪个功能（默认 day_now）"
+          },
+          "date": {
+            "type": "string",
+            "description": "day_recall：目标日期，YYYY-MM-DD，默认今天"
+          },
+          "detail": {
+            "type": "boolean",
+            "description": "life_now：true 时额外回「最近心境原文 + 最近记下的几件事」"
+          },
+          "activity": {
+            "type": "string",
+            "description": "life_set：一句话，例如「在煮东西，快好了」"
+          },
+          "text": {
+            "type": "string",
+            "description": "life_event=一句话小事；together_note=这件事本身(≤200字)；together_thread=要接的是什么(≤200字)"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "together_recall：每类最多返回几条，默认 10"
+          },
+          "who": {
+            "type": "string",
+            "description": "together_recall=只查这个人(QQ号)；together_note=记在谁身上(填 favoredKey 的 QQ 号)"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "session",
+              "said",
+              "first",
+              "open"
+            ],
+            "description": "together_note：session=一起做了点什么；said=他跟你说了件要紧的；first=第一次；open=为某话头留的(配 threadId)。缺省 session"
+          },
+          "threadId": {
+            "type": "string",
+            "description": "together_note：这条属于哪个话头(fish_life(action=\"together_thread\") 给的 id)"
+          },
+          "followAfterHours": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1440,
+            "description": "together_thread：过多少小时后标记到点，缺省不设时间"
+          },
+          "id": {
+            "type": "string",
+            "description": "together_resolve：话头 id(形如 t3)，不填只列出悬着的"
+          },
+          "outcome": {
+            "type": "string",
+            "description": "together_resolve：后来怎么了，一句话"
+          }
+        },
+        "required": []
+      },
+      "tags": [
+        "read",
+        "write"
+      ],
+      "summary": "作息与共同经历：day_now/day_recall 看食时日账；life_now 看旧短期状态；life_set 改在"
+    }
+  ],
+  "events": [
+    {
+      "type": "fishtools.recall",
+      "description": {
+        "zh": "自动记忆回想：对话触发时按原话直查/别名钩子/关键词回捞相关记忆并注入上下文（≤1200 字）。",
+        "en": "Automatic memory recall: retrieves relevant verbatim/alias/keyword memories into turn context (<=1200 chars)."
+      },
+      "trigger": "piggyback",
+      "tags": [
+        "memory",
+        "recall"
+      ]
+    },
+    {
+      "type": "fishtools.watch",
+      "description": {
+        "zh": "守夜提醒：主人不在或静默期间攒够高价值事件时唤醒一轮。",
+        "en": "Night-watch wake event when buffered high-value events pass threshold."
+      },
+      "trigger": "flush",
+      "tags": [
+        "watch"
+      ]
+    }
+  ],
+  "prompts": [
+    {
+      "key": "worlds.fishtools.envPrompt",
+      "title": "鱼脑记忆 · 环境提示词",
+      "role": "envPrompt",
+      "content": "# 鱼脑\n\n{{fishtools.stateCard}}\n{{fishtools.resumeLine}}\n\n{{fishtools.rules}}\n\n{{fishtools.mood}}\n\n{{fishtools.cards}}\n\n{{fishtools.sticker}}\n\n{{fishtools.stickerToday}}\n\n{{fishtools.intents}}\n\n**说话味道**：判据三条，见 `workspace/说话味道-鱼八股.md`；机器闸只在气泡那边拦，QQ 这边靠这三条。\n**配图时机**：由你自己判断是否适合配图，不设固定频率，也不要求每次都发。吐槽、逮到梗、道晚安、被顺毛夸等自然语境可以主动考虑；需要时先用 `fish_sticker(action=\"candidates\", mood=...)` 看可用候选作为参考，再由你结合语境决定是否发送并明确选具体文件名。候选列表不会替你选图；`select` 校验当前表情索引中的精确文件名及磁盘文件是否存在。成功后把返回的 `[表情包:文件名]` 放进 `qq_send`。不确定时可以不配图。\n**识海 vs 鱼脑**：鱼脑=谁哪天说了什么、带出处、自动入库，你不用管；识海(`fish_note(action=\"remember\")`)=一段经历＋你当时的感受＋后来想法变了补一笔，**只有这个要你主动写**，写完原文不可改。只问一句：以后我会想知道「当时我怎么想的」吗？想→写识海；不想→什么都不做。\n**写识海带指针**：依据来自鱼脑某条记忆，先 `fish_shihai({action:\"link\", entryId})` 拿 `fish:<id>` 放进 `provenance`；以后看到 `〔来源 fish:e_xxx〕` 就知道原话在哪。要引原话先 `fish_memory` 或用 `id=` 直取；只要大意就用识海给的，省一次调用。\n**回执**：`〔#AB12 · 转述〕`——`#AB12` 是短句柄（`fish_note(action=\"alias\")`／`fish_shihai(action=\"link\")` 可直接用）；`转述`＝别人说的，别当亲历；`知识`＝资料；`来源不明`＝判不准就说不准，别编。\n**顺手写别名**：重要的事记完调 `fish_note({action:\"alias\", entryId, alias})` 写 1~3 个「别人可能怎么问」；别名命中直接置顶，是最硬的召回通道。- 写记忆（`fish_note` action=\"remember\"）**必须带 `ask`**：1~3 个「以后我可能会怎么问这件事」的短说法（2~20 字）。换一种说法查询全靠这几个别名命中；不带的话，那条记忆以后换个问法就查不回来了。\n"
+    }
+  ]
+}

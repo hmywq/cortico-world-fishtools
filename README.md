@@ -1,8 +1,8 @@
 <div align="center">
 
-# 🐟 鱼脑 · FishTools
+# 🐟 鱼脑记忆 · FishBrain (`cortico-world-fishtools`)
 
-**给 Coo（Coopanion）打造的纯本地长期记忆与召回世界**
+**纯本地、零向量模型的 Coo（Coopanion）长期记忆与 3D 星图世界**
 
 *她说过的话，按她自己的说法存起来；以后用她自己的说法就能翻回来。*
 
@@ -78,9 +78,12 @@ cortico-world-fishtools
 
 </details>
 
-### 第 2 步：启用世界并配置身份表（`identity`）
+### 第 2 步：配置身份表（`identity`）——支持可视化填表，30 秒搞定
 
-编辑 `data/home/companion/config.json`：
+装完重启一次 Coo 后，直接打开 **WebUI → 扩展 → 鱼脑记忆 → 设置面板**，在「身份（identity）」卡片里填入机器人 QQ/昵称和主人 QQ/昵称并保存即可，**无需手敲 JSON**！
+
+<details>
+<summary>进阶方式：手动编辑 <code>data/home/companion/config.json</code></summary>
 
 ```json
 {
@@ -102,6 +105,8 @@ cortico-world-fishtools
   }
 }
 ```
+
+</details>
 
 > [!IMPORTANT]
 > **身份表（`identity`）是最关键的一步！**  
